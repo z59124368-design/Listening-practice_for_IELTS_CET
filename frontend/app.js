@@ -27,20 +27,11 @@
     } catch (_) {}
   }
 
-  function getClientId() {
-    try {
-      let id = sessionStorage.getItem("ls.clientId");
-      if (!id) {
-        id =
-          typeof crypto !== "undefined" && crypto.randomUUID
-            ? crypto.randomUUID()
-            : `c-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
-        sessionStorage.setItem("ls.clientId", id);
-      }
-      return id;
-    } catch (_) {
-      return `c-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+  function createClientId() {
+    if (typeof crypto !== "undefined" && crypto.randomUUID) {
+      return crypto.randomUUID();
     }
+    return `c-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
   }
 
   const state = {
@@ -72,8 +63,10 @@
     translateJob: null,
     settingsCache: null,
     clearApiKeyPending: false,
-    clientId: getClientId(),
+    clientId: createClientId(),
+    lifecycleSource: null,
     heartbeatTimer: null,
+    clientClosedSent: false,
     isShutDown: false,
     confirmResolver: null,
   };
@@ -153,9 +146,15 @@
     }
   }
 
+  function hasAnyTextSelection() {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed) return false;
+    return sel.toString().length > 0;
+  }
+
   function hasTextSelectionIn(container) {
     const sel = window.getSelection ? window.getSelection() : null;
-    if (!sel || sel.isCollapsed || !sel.toString().trim()) return false;
+    if (!sel || sel.isCollapsed || sel.toString().length === 0) return false;
     if (!container) return true;
     const anchor = sel.anchorNode;
     const focus = sel.focusNode;
@@ -229,8 +228,15 @@
   // Theme & Sidebar State
   function syncThemeButton() {
     const isLight = document.body.classList.contains("theme-light");
-    $("themeToggleBtn").textContent = isLight ? "☀️" : "🌙";
-    $("themeToggleBtn").title = isLight ? "切换到深色主题" : "切换到浅色主题";
+    const icon = isLight ? "☀️" : "🌙";
+    const tip = isLight ? "切换到深色主题" : "切换到浅色主题";
+    for (const id of ["themeToggleBtn", "themeToggleBtnTop"]) {
+      const btn = $(id);
+      if (btn) {
+        btn.textContent = icon;
+        btn.title = tip;
+      }
+    }
   }
 
   function initTheme() {
@@ -249,12 +255,17 @@
   function applySidebarCollapsedState() {
     const sidebar = $("sidebar");
     sidebar.classList.toggle("collapsed", state.sidebarCollapsed);
+    document.body.classList.toggle("sidebar-hidden", state.sidebarCollapsed);
     const collapseBtn = $("collapseSidebarBtn");
     if (collapseBtn) {
-      collapseBtn.textContent = state.sidebarCollapsed ? "»" : "«";
-      collapseBtn.title = state.sidebarCollapsed ? "展开侧边栏 (⌘\\)" : "收起侧边栏 (⌘\\)";
+      collapseBtn.textContent = "«";
+      collapseBtn.title = "隐藏侧边栏 (⌘\\)";
     }
-    $("toggleSidebarBtn").setAttribute("aria-expanded", String(!state.sidebarCollapsed));
+    const toggleBtn = $("toggleSidebarBtn");
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", String(!state.sidebarCollapsed));
+      toggleBtn.title = state.sidebarCollapsed ? "显示侧边栏 (⌘\\)" : "隐藏侧边栏 (⌘\\)";
+    }
   }
 
   function closeMobileDrawer() {
@@ -604,6 +615,8 @@
     if (!slot) return;
     slot.innerHTML = "";
     row._flushNoteSave = null;
+    row._flushNoteKeepalive = null;
+    row._currentNoteValue = null;
 
     const isEditing = state.editingNoteId === sentence.id;
     const noteText = (sentence.note || "").trim();
@@ -627,6 +640,8 @@
 
       textarea.value = sentence.note || "";
       let lastSaved = (sentence.note || "").trim();
+      let savingValue = null;
+      let inFlightPromise = null;
       let debounceTimer = null;
       let saveSeq = 0;
 
@@ -640,31 +655,58 @@
       const performSave = async (rawValue) => {
         clearDebounce();
         const trimmed = rawValue.trim();
-        if (trimmed === lastSaved) {
+        if (trimmed === lastSaved && savingValue === null) {
           statusEl.textContent = trimmed ? "已保存 ✓" : "";
           statusEl.className = "note-save-status" + (trimmed ? " saved" : "");
           return;
         }
+        if (inFlightPromise && savingValue === trimmed) {
+          return inFlightPromise;
+        }
         const seq = ++saveSeq;
+        savingValue = trimmed;
         statusEl.textContent = "保存中...";
         statusEl.className = "note-save-status";
-        try {
-          const updated = await patchSentence(sentence.id, { note: rawValue }, { rerender: false });
-          if (seq !== saveSeq) return;
-          sentence.note = updated.note || "";
-          lastSaved = (updated.note || "").trim();
-          statusEl.textContent = lastSaved ? "已保存 ✓" : "已清空 ✓";
-          statusEl.className = "note-save-status saved";
-          updateRowNoteBadge(row, sentence);
-        } catch (err) {
-          if (seq !== saveSeq) return;
-          statusEl.textContent = "保存失败";
-          statusEl.className = "note-save-status error";
-          showToast(err.message || "保存笔记失败", "error");
-        }
+        const run = (async () => {
+          try {
+            const updated = await patchSentence(sentence.id, { note: rawValue }, { rerender: false });
+            if (seq !== saveSeq) return;
+            sentence.note = updated.note || "";
+            lastSaved = (updated.note || "").trim();
+            statusEl.textContent = lastSaved ? "已保存 ✓" : "已清空 ✓";
+            statusEl.className = "note-save-status saved";
+            updateRowNoteBadge(row, sentence);
+          } catch (err) {
+            if (seq !== saveSeq) return;
+            statusEl.textContent = "保存失败";
+            statusEl.className = "note-save-status error";
+            showToast(err.message || "保存笔记失败", "error");
+          } finally {
+            if (seq === saveSeq) {
+              savingValue = null;
+              inFlightPromise = null;
+            }
+          }
+        })();
+        inFlightPromise = run;
+        return run;
       };
 
       row._flushNoteSave = () => performSave(textarea.value);
+      row._flushNoteKeepalive = () => {
+        clearDebounce();
+        const raw = textarea.value;
+        const trimmed = raw.trim();
+        if (trimmed === lastSaved || !state.currentProject) return;
+        lastSaved = trimmed;
+        sentence.note = trimmed;
+        fetch(`/api/projects/${state.currentProject.id}/sentences/${sentence.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ note: raw }),
+          keepalive: true,
+        }).catch(() => {});
+      };
       row._currentNoteValue = () => textarea.value;
 
       const closeEditor = async () => {
@@ -702,6 +744,10 @@
           e.stopPropagation();
           closeEditor();
         }
+      });
+
+      doneBtn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
       });
 
       doneBtn.addEventListener("click", (e) => {
@@ -806,7 +852,7 @@
       const transText = (s.translation || "").trim();
 
       row.innerHTML = `
-        <div class="lyric-time-col">
+        <div class="lyric-time-col" title="点击立即从该句开始播放">
           <span class="lyric-idx">#${String(spokenOrdinal).padStart(2, "0")}${
             lowConf ? '<span class="conf-dot" title="自动插值边界，可点击右侧微调"></span>' : ""
           }${hasNote ? '<span class="note-indicator" title="此句有笔记">📝</span>' : ""}</span>
@@ -831,16 +877,38 @@
         <div class="lyric-note-slot"></div>
       `;
 
-      // Selection-safe sentence click handling
+      // Clicking the timestamp column jumps immediately (non-selectable area)
+      row.querySelector(".lyric-time-col").addEventListener("click", (e) => {
+        e.stopPropagation();
+        cancelPendingSentenceClick();
+        if (state.blindMode) {
+          row.classList.toggle("revealed");
+        }
+        onSentenceClicked(s);
+      });
+
+      // Selection-safe sentence body click handling (drag, double-click, triple-click, or click-to-deselect never triggers playback)
       const bodyEl = row.querySelector(".lyric-body");
       let downX = 0;
       let downY = 0;
+      let dragMoved = false;
+      let hadSelectionOnDown = false;
 
       bodyEl.addEventListener("mousedown", (e) => {
         if (e.button !== 0) return;
         downX = e.clientX;
         downY = e.clientY;
+        dragMoved = false;
+        hadSelectionOnDown = hasAnyTextSelection();
         cancelPendingSentenceClick();
+      });
+
+      bodyEl.addEventListener("mousemove", (e) => {
+        if (!(e.buttons & 1) || dragMoved) return;
+        if (Math.hypot(e.clientX - downX, e.clientY - downY) > 3) {
+          dragMoved = true;
+          cancelPendingSentenceClick();
+        }
       });
 
       bodyEl.addEventListener("dblclick", () => {
@@ -849,20 +917,24 @@
 
       bodyEl.addEventListener("click", (e) => {
         if (e.button !== 0) return;
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+          cancelPendingSentenceClick();
+          return;
+        }
         const dist = Math.hypot(e.clientX - downX, e.clientY - downY);
-        if (dist > 4 || e.detail > 1 || hasTextSelectionIn(row)) {
+        if (hadSelectionOnDown || dragMoved || dist > 3 || e.detail > 1 || hasAnyTextSelection()) {
           cancelPendingSentenceClick();
           return;
         }
         cancelPendingSentenceClick();
         state.pendingClickTimer = setTimeout(() => {
           state.pendingClickTimer = null;
-          if (hasTextSelectionIn(row)) return;
+          if (hasAnyTextSelection()) return;
           if (state.blindMode) {
             row.classList.toggle("revealed");
           }
           onSentenceClicked(s);
-        }, 220);
+        }, 300);
       });
 
       // Prevent note interactions from bubbling into playback
@@ -910,6 +982,7 @@
       // Inline timestamp & text editor
       row.querySelector(".btn-edit").addEventListener("click", (e) => {
         e.stopPropagation();
+        closeOpenNoteEditorIfAny(null);
         state.editingSentenceId = state.editingSentenceId === s.id ? null : s.id;
         renderLyrics();
       });
@@ -1524,9 +1597,12 @@
     ctx.fillRect(px - 1, 0, 2, h);
   }
 
-  // Heartbeat & Lifecycle Auto-Exit
+  // Lifecycle Stream (SSE) + Heartbeat Fallback for Instant Auto-Exit
   function sendHeartbeat() {
     if (state.isShutDown) return;
+    if (state.lifecycleSource && state.lifecycleSource.readyState === EventSource.OPEN) {
+      return;
+    }
     fetch("/api/heartbeat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1535,30 +1611,70 @@
     }).catch(() => {});
   }
 
-  function startHeartbeat() {
+  function closeLifecycleStream() {
+    if (state.lifecycleSource) {
+      try {
+        state.lifecycleSource.close();
+      } catch (_) {}
+      state.lifecycleSource = null;
+    }
+  }
+
+  function notifyClientClosed() {
+    if (state.isShutDown || state.clientClosedSent) return;
+    state.clientClosedSent = true;
+    // Flush any unsaved note edit with keepalive before leaving
+    if (state.editingNoteId != null) {
+      const openRow = document.querySelector(`.lyric-row[data-id="${state.editingNoteId}"]`);
+      if (openRow && typeof openRow._flushNoteKeepalive === "function") {
+        openRow._flushNoteKeepalive();
+      }
+    }
+    closeLifecycleStream();
+    const payload = JSON.stringify({ client_id: state.clientId });
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon("/api/client-closed", payload);
+    } else {
+      fetch("/api/client-closed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+        keepalive: true,
+      }).catch(() => {});
+    }
+  }
+
+  function openLifecycleStream() {
+    if (state.isShutDown || state.lifecycleSource) return;
+    if (typeof EventSource !== "undefined") {
+      try {
+        state.lifecycleSource = new EventSource(`/api/lifecycle?client_id=${encodeURIComponent(state.clientId)}`);
+        return;
+      } catch (_) {}
+    }
     sendHeartbeat();
+  }
+
+  function startHeartbeat() {
+    openLifecycleStream();
     state.heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
 
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
+        state.clientClosedSent = false;
+        if (!state.lifecycleSource) openLifecycleStream();
         sendHeartbeat();
       }
     });
 
-    window.addEventListener("pagehide", () => {
-      if (state.isShutDown) return;
-      const payload = JSON.stringify({ client_id: state.clientId });
-      if (navigator.sendBeacon) {
-        navigator.sendBeacon("/api/client-closed", payload);
-      } else {
-        fetch("/api/client-closed", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: payload,
-          keepalive: true,
-        }).catch(() => {});
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted) {
+        state.clientClosedSent = false;
+        openLifecycleStream();
       }
     });
+
+    window.addEventListener("pagehide", notifyClientClosed);
   }
 
   async function requestShutdown() {
@@ -1575,6 +1691,7 @@
       clearInterval(state.heartbeatTimer);
       state.heartbeatTimer = null;
     }
+    closeLifecycleStream();
     stopPolling();
     clearLoopTimer();
     cancelBatchTranslate(true);
@@ -1602,15 +1719,25 @@
 
   // Event Bindings
   function initEvents() {
-    // Theme toggle
-    $("themeToggleBtn").addEventListener("click", () => {
+    // Theme toggle (sidebar + topbar when sidebar is hidden)
+    const onThemeToggle = () => {
       const isLight = document.body.classList.toggle("theme-light");
       document.body.classList.toggle("theme-dark", !isLight);
       writeStorage("ls.theme", isLight ? "light" : "dark");
       syncThemeButton();
       updateSpeakerBadgeStyles();
       drawWaveform();
+    };
+    $("themeToggleBtn").addEventListener("click", onThemeToggle);
+    $("themeToggleBtnTop")?.addEventListener("click", onThemeToggle);
+
+    // Cancel any pending single-click playback as soon as text is selected or copied
+    document.addEventListener("selectionchange", () => {
+      if (hasAnyTextSelection()) {
+        cancelPendingSentenceClick();
+      }
     });
+    document.addEventListener("copy", cancelPendingSentenceClick);
 
     // Sidebar controls
     $("toggleSidebarBtn").addEventListener("click", toggleSidebar);
@@ -1620,15 +1747,19 @@
       if (e.propertyName === "width") drawWaveform();
     });
 
-    // Settings & Shutdown buttons
-    $("settingsBtn").addEventListener("click", () => {
+    // Settings & Shutdown buttons (sidebar + topbar when sidebar is hidden)
+    const onOpenSettings = () => {
       closeMobileDrawer();
       openSettingsModal();
-    });
-    $("shutdownBtn").addEventListener("click", () => {
+    };
+    const onRequestShutdown = () => {
       closeMobileDrawer();
       requestShutdown();
-    });
+    };
+    $("settingsBtn").addEventListener("click", onOpenSettings);
+    $("settingsBtnTop")?.addEventListener("click", onOpenSettings);
+    $("shutdownBtn").addEventListener("click", onRequestShutdown);
+    $("shutdownBtnTop")?.addEventListener("click", onRequestShutdown);
 
     $("newProjectBtn").addEventListener("click", () => {
       closeOpenNoteEditorIfAny(null);
@@ -1982,6 +2113,7 @@
     });
 
     $("searchInput").addEventListener("input", (e) => {
+      closeOpenNoteEditorIfAny(null);
       state.searchQuery = e.target.value;
       renderLyrics();
     });
@@ -2023,7 +2155,12 @@
     document.querySelectorAll("[data-export]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (!state.currentProject) return;
-        window.location.href = `/api/projects/${state.currentProject.id}/export?format=${btn.dataset.export}`;
+        const link = document.createElement("a");
+        link.href = `/api/projects/${state.currentProject.id}/export?format=${btn.dataset.export}`;
+        link.download = "";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
       });
     });
 

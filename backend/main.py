@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import json
 import mimetypes
@@ -16,7 +17,7 @@ from typing import Any, AsyncIterator, Optional
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -55,13 +56,14 @@ ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus", 
 _ACTIVE_JOBS: set[str] = set()
 _JOBS_LOCK = threading.Lock()
 
-# Browser client heartbeat watchdog for auto-exit when all tabs close
+# Browser client lifecycle watchdog (SSE + heartbeat) for auto-exit when all tabs close
 HEARTBEAT_TIMEOUT_SEC = 150.0
-EMPTY_GRACE_SEC = 5.0
-WATCHDOG_INTERVAL_SEC = 2.0
+EMPTY_GRACE_SEC = 3.5
+WATCHDOG_INTERVAL_SEC = 1.0
 
 _CLIENTS_LOCK = threading.Lock()
 _CLIENTS: dict[str, float] = {}
+_SSE_CLIENTS: dict[str, int] = {}
 _EVER_HAD_CLIENT = False
 _EMPTY_SINCE: Optional[float] = None
 _SHUTDOWN_TRIGGERED = False
@@ -79,6 +81,7 @@ def _trigger_shutdown(delay_sec: float = 0.0) -> None:
         if _SHUTDOWN_TRIGGERED:
             return
         _SHUTDOWN_TRIGGERED = True
+    _WATCHDOG_STOP.set()
 
     def _send_sigint() -> None:
         if delay_sec > 0:
@@ -87,6 +90,9 @@ def _trigger_shutdown(delay_sec: float = 0.0) -> None:
             os.kill(os.getpid(), signal.SIGINT)
         except OSError:
             pass
+        # Failsafe: if uvicorn is still alive 5s later (e.g., stuck socket), exit cleanly
+        time.sleep(5.0)
+        os._exit(0)
 
     threading.Thread(target=_send_sigint, name="listensync-shutdown", daemon=True).start()
 
@@ -99,14 +105,18 @@ def _watchdog_loop() -> None:
         now = time.monotonic()
         should_exit = False
         with _CLIENTS_LOCK:
-            stale = [cid for cid, last_ts in _CLIENTS.items() if now - last_ts > HEARTBEAT_TIMEOUT_SEC]
+            stale = [
+                cid
+                for cid, last_ts in _CLIENTS.items()
+                if cid not in _SSE_CLIENTS and now - last_ts > HEARTBEAT_TIMEOUT_SEC
+            ]
             for cid in stale:
                 _CLIENTS.pop(cid, None)
 
             if not _EVER_HAD_CLIENT:
                 continue
 
-            if _CLIENTS:
+            if _SSE_CLIENTS or _CLIENTS:
                 _EMPTY_SINCE = None
                 continue
 
@@ -134,6 +144,7 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
     _WATCHDOG_STOP.clear()
     with _CLIENTS_LOCK:
         _CLIENTS.clear()
+        _SSE_CLIENTS.clear()
         _EVER_HAD_CLIENT = False
         _EMPTY_SINCE = None
         _SHUTDOWN_TRIGGERED = False
@@ -150,6 +161,16 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="ListenSync API", version="1.0.0", lifespan=_lifespan)
+
+
+@app.middleware("http")
+async def _no_cache_frontend_middleware(request: Request, call_next: Any) -> Any:
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 
 class SentenceUpdate(BaseModel):
@@ -290,6 +311,52 @@ async def _parse_json_body(request: Request) -> dict[str, Any]:
         return {}
 
 
+@app.get("/api/lifecycle")
+async def api_lifecycle(request: Request, client_id: str = Query(..., min_length=1)) -> StreamingResponse:
+    """Server-Sent Events stream for instant browser-tab disconnect detection."""
+    cid = client_id.strip()
+
+    async def _stream() -> AsyncIterator[str]:
+        global _EVER_HAD_CLIENT, _EMPTY_SINCE
+        with _CLIENTS_LOCK:
+            _SSE_CLIENTS[cid] = _SSE_CLIENTS.get(cid, 0) + 1
+            _EVER_HAD_CLIENT = True
+            _EMPTY_SINCE = None
+        try:
+            yield ": connected\n\n"
+            last_ping = time.monotonic()
+            while not _WATCHDOG_STOP.is_set() and not _SHUTDOWN_TRIGGERED:
+                if await request.is_disconnected():
+                    break
+                now = time.monotonic()
+                if now - last_ping >= 12.0:
+                    last_ping = now
+                    yield ": ping\n\n"
+                await asyncio.sleep(0.35)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            with _CLIENTS_LOCK:
+                remaining = _SSE_CLIENTS.get(cid, 0) - 1
+                if remaining > 0:
+                    _SSE_CLIENTS[cid] = remaining
+                else:
+                    _SSE_CLIENTS.pop(cid, None)
+                    _CLIENTS.pop(cid, None)
+                if _EVER_HAD_CLIENT and not _SSE_CLIENTS and not _CLIENTS and _EMPTY_SINCE is None:
+                    _EMPTY_SINCE = time.monotonic()
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @app.post("/api/heartbeat")
 async def api_heartbeat(request: Request) -> dict[str, Any]:
     global _EVER_HAD_CLIENT, _EMPTY_SINCE
@@ -302,7 +369,7 @@ async def api_heartbeat(request: Request) -> dict[str, Any]:
         _CLIENTS[client_id] = now
         _EVER_HAD_CLIENT = True
         _EMPTY_SINCE = None
-        active_count = len(_CLIENTS)
+        active_count = len(set(_CLIENTS.keys()) | set(_SSE_CLIENTS.keys()))
     return {"ok": True, "active_clients": active_count}
 
 
@@ -314,9 +381,10 @@ async def api_client_closed(request: Request) -> dict[str, Any]:
     with _CLIENTS_LOCK:
         if client_id:
             _CLIENTS.pop(client_id, None)
-        if _EVER_HAD_CLIENT and not _CLIENTS and _EMPTY_SINCE is None:
+            _SSE_CLIENTS.pop(client_id, None)
+        if _EVER_HAD_CLIENT and not _SSE_CLIENTS and not _CLIENTS and _EMPTY_SINCE is None:
             _EMPTY_SINCE = time.monotonic()
-        active_count = len(_CLIENTS)
+        active_count = len(set(_CLIENTS.keys()) | set(_SSE_CLIENTS.keys()))
     return {"ok": True, "active_clients": active_count}
 
 

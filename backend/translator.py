@@ -6,6 +6,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import urllib.error
 import urllib.request
@@ -17,6 +18,34 @@ from .storage import DATA_DIR
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
 _SETTINGS_LOCK = threading.RLock()
+_SSL_CONTEXT: Optional[ssl.SSLContext] = None
+_SSL_LOCK = threading.Lock()
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    """Build an SSLContext that trusts macOS/system root certificates (fixes python.org & proxy CAs)."""
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is not None:
+        return _SSL_CONTEXT
+    with _SSL_LOCK:
+        if _SSL_CONTEXT is not None:
+            return _SSL_CONTEXT
+        try:
+            import truststore  # type: ignore[import-not-found]
+
+            _SSL_CONTEXT = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            return _SSL_CONTEXT
+        except Exception:
+            pass
+        try:
+            import certifi  # type: ignore[import-not-found]
+
+            _SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+            return _SSL_CONTEXT
+        except Exception:
+            pass
+        _SSL_CONTEXT = ssl.create_default_context()
+        return _SSL_CONTEXT
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "base_url": "https://api.deepseek.com/v1",
@@ -113,6 +142,8 @@ def _build_completions_url(base_url: str) -> str:
 
 def _strip_code_fences(text: str) -> str:
     cleaned = text.strip()
+    # Strip reasoning blocks such as <think>...</think> emitted by thinking models
+    cleaned = re.sub(r"<think>[\s\S]*?</think>\s*", "", cleaned, flags=re.IGNORECASE).strip()
     fence_match = re.match(r"^```(?:json|JSON)?\s*\n?(.*?)\n?```\s*$", cleaned, flags=re.DOTALL)
     if fence_match:
         return fence_match.group(1).strip()
@@ -244,40 +275,61 @@ def translate_batch(
     if context:
         user_obj["context_before"] = [c for c in context if c and c.strip()]
 
-    req_body = json.dumps(
-        {
-            "model": model,
-            "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_obj, ensure_ascii=False)},
-            ],
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
+    payload_obj: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(user_obj, ensure_ascii=False)},
+        ],
+    }
 
-    req = urllib.request.Request(
-        endpoint,
-        data=req_body,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "ListenSync/1.0",
-        },
-        method="POST",
-    )
+    ssl_ctx = _get_ssl_context() if endpoint.startswith("https://") else None
+
+    def _send(body_dict: dict[str, Any]) -> str:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(body_dict, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "ListenSync/1.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            return resp.read().decode("utf-8", errors="replace")
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw_resp = resp.read().decode("utf-8", errors="replace")
+        raw_resp = _send(payload_obj)
     except urllib.error.HTTPError as exc:
         err_body = ""
         try:
             err_body = exc.read(4096).decode("utf-8", errors="replace")
         except Exception:
             pass
-        raise TranslatorError(_extract_http_error_message(exc.code, err_body), status_code=502) from exc
+        # Some reasoning models reject the temperature parameter; retry once without it
+        if exc.code == 400 and "temperature" in err_body.lower() and "temperature" in payload_obj:
+            retry_obj = {k: v for k, v in payload_obj.items() if k != "temperature"}
+            try:
+                raw_resp = _send(retry_obj)
+            except urllib.error.HTTPError as exc2:
+                err_body2 = ""
+                try:
+                    err_body2 = exc2.read(4096).decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+                raise TranslatorError(_extract_http_error_message(exc2.code, err_body2), status_code=502) from exc2
+            except (TimeoutError, socket.timeout) as exc2:
+                raise TranslatorError("翻译请求超时，请检查网络连接或稍后重试", status_code=504) from exc2
+            except urllib.error.URLError as exc2:
+                reason2 = getattr(exc2, "reason", exc2)
+                raise TranslatorError(f"无法连接到翻译服务，请检查 Base URL 或网络设置（{reason2}）", status_code=502) from exc2
+            except OSError as exc2:
+                raise TranslatorError(f"网络请求失败：{exc2}", status_code=502) from exc2
+        else:
+            raise TranslatorError(_extract_http_error_message(exc.code, err_body), status_code=502) from exc
     except (TimeoutError, socket.timeout) as exc:
         raise TranslatorError("翻译请求超时，请检查网络连接或稍后重试", status_code=504) from exc
     except urllib.error.URLError as exc:
@@ -294,11 +346,21 @@ def translate_batch(
         raise TranslatorError("翻译服务返回了无法解析的响应内容", status_code=502) from exc
 
     try:
-        content = resp_json["choices"][0]["message"]["content"]
+        raw_content = resp_json["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise TranslatorError("翻译服务响应缺少有效译文内容（choices[0].message.content）", status_code=502) from exc
 
-    if not isinstance(content, str) or not content.strip():
+    if isinstance(raw_content, list):
+        parts = [
+            str(part.get("text") or "")
+            for part in raw_content
+            if isinstance(part, dict) and part.get("text")
+        ]
+        content = "".join(parts)
+    else:
+        content = raw_content if isinstance(raw_content, str) else ""
+
+    if not content.strip():
         raise TranslatorError("翻译模型返回了空内容，请重试", status_code=502)
 
     expected_ids = [it["id"] for it in payload_items]

@@ -57,6 +57,13 @@ if ! .venv/bin/python -c "import sys, fastapi, uvicorn, pymupdf, faster_whisper,
     || .venv/bin/pip install -r requirements.txt
 fi
 
+# If ListenSync is already running on this port, just open the browser and exit cleanly
+if .venv/bin/python -c "import urllib.request; urllib.request.urlopen('${URL}/api/projects', timeout=0.6).read()" >/dev/null 2>&1; then
+  echo "ListenSync 已在运行，正在打开浏览器: ${URL}"
+  open_browser "${URL}"
+  exit 0
+fi
+
 echo "正在启动 ListenSync 听力歌词同步器: ${URL}"
 (
   for _ in $(seq 1 40); do
@@ -68,6 +75,7 @@ echo "正在启动 ListenSync 听力歌词同步器: ${URL}"
   done
 ) &
 BROWSER_PID=$!
+SERVER_PID=""
 
 cleanup() {
   if [ -n "${BROWSER_PID:-}" ]; then
@@ -77,13 +85,28 @@ cleanup() {
   fi
 }
 
+on_signal() {
+  if [ -n "${SERVER_PID:-}" ]; then
+    kill -TERM "${SERVER_PID}" >/dev/null 2>&1 || true
+    wait "${SERVER_PID}" >/dev/null 2>&1 || true
+    SERVER_PID=""
+  fi
+  cleanup
+  echo "ListenSync 已退出"
+  exit 0
+}
+
 trap 'cleanup' EXIT
-trap 'cleanup; echo "ListenSync 已退出"; exit 0' INT TERM
+trap 'on_signal' INT TERM HUP
+
+.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port "${PORT}" --timeout-graceful-shutdown 2 &
+SERVER_PID=$!
 
 set +e
-.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port "${PORT}"
+wait "${SERVER_PID}"
 SERVER_EXIT=$?
 set -e
+SERVER_PID=""
 
 cleanup
 if [ "${SERVER_EXIT}" -eq 0 ]; then

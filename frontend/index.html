@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ListenSync · 听力歌词同步精听器</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎵</text></svg>" />
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/style.css?v=20261202" />
 </head>
 <body class="theme-dark">
   <script>
@@ -34,7 +34,7 @@
             <div class="brand-sub">听力歌词同步精听</div>
           </div>
         </div>
-        <button class="icon-btn sidebar-collapse-btn" id="collapseSidebarBtn" title="收起侧边栏 (⌘\)">«</button>
+        <button class="icon-btn sidebar-collapse-btn" id="collapseSidebarBtn" title="隐藏侧边栏 (⌘\)">«</button>
       </div>
 
       <div class="sidebar-actions">
@@ -56,7 +56,7 @@
         <div class="shortcut-row"><span>重听当前句</span><kbd>R</kbd></div>
         <div class="shortcut-row"><span>连续 / 单句 / 循环</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></span></div>
         <div class="shortcut-row"><span>盲听遮罩</span><kbd>B</kbd></div>
-        <div class="shortcut-row"><span>收起 / 展开侧边栏</span><kbd>⌘\</kbd></div>
+        <div class="shortcut-row"><span>隐藏 / 显示侧边栏</span><kbd>⌘\</kbd></div>
       </div>
 
       <div class="sidebar-footer">
@@ -71,13 +71,14 @@
       <!-- Top Bar -->
       <header class="topbar" id="topbar">
         <div class="topbar-left">
-          <button class="icon-btn" id="toggleSidebarBtn" title="收起 / 展开侧边栏 (⌘\)" aria-label="切换侧边栏">☰</button>
+          <button class="icon-btn" id="toggleSidebarBtn" title="隐藏 / 显示侧边栏 (⌘\)" aria-label="切换侧边栏">☰</button>
           <div class="track-meta" id="trackMeta">
             <h1 class="track-title" id="trackTitle">欢迎使用 ListenSync</h1>
             <div class="track-sub" id="trackSub">上传 MP3 音频与 PDF 原文，像看歌词一样听听力、逐句精听</div>
           </div>
         </div>
 
+        <div class="topbar-right">
         <div class="topbar-tools hidden" id="playerTools">
           <div class="search-box">
             <span class="search-icon" aria-hidden="true">🔍</span>
@@ -130,6 +131,13 @@
               <button data-export="md">导出笔记 (.md)</button>
             </div>
           </div>
+        </div>
+
+        <div class="topbar-quick-actions" id="topbarQuickActions">
+          <button class="icon-btn" id="themeToggleBtnTop" title="切换深浅色主题">🌙</button>
+          <button class="icon-btn" id="settingsBtnTop" title="翻译 API 设置">⚙</button>
+          <button class="icon-btn danger-hover" id="shutdownBtnTop" title="退出程序">⏻</button>
+        </div>
         </div>
       </header>
 
@@ -419,6 +427,6 @@
   </div>
 
   <audio id="audioPlayer" preload="auto"></audio>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261202"></script>
 </body>
 </html>
