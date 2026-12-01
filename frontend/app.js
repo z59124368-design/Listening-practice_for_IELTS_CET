@@ -1,6 +1,48 @@
 (() => {
   "use strict";
 
+  const PROVIDER_PRESETS = {
+    deepseek: { base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+    openai: { base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+    qwen: { base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+    kimi: { base_url: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },
+    siliconflow: { base_url: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
+  };
+
+  const TRANSLATE_BATCH_SIZE = 15;
+  const HEARTBEAT_INTERVAL_MS = 10000;
+
+  function readStorage(key, fallback = null) {
+    try {
+      const val = localStorage.getItem(key);
+      return val === null ? fallback : val;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function writeStorage(key, value) {
+    try {
+      localStorage.setItem(key, value);
+    } catch (_) {}
+  }
+
+  function getClientId() {
+    try {
+      let id = sessionStorage.getItem("ls.clientId");
+      if (!id) {
+        id =
+          typeof crypto !== "undefined" && crypto.randomUUID
+            ? crypto.randomUUID()
+            : `c-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+        sessionStorage.setItem("ls.clientId", id);
+      }
+      return id;
+    } catch (_) {
+      return `c-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+    }
+  }
+
   const state = {
     projects: [],
     currentProject: null,
@@ -11,17 +53,29 @@
     autoScroll: true,
     userScrolling: false,
     blindMode: false,
+    showTranslation: readStorage("ls.showTranslation", "1") !== "0",
+    notesOnly: false,
+    sidebarCollapsed: readStorage("ls.sidebarCollapsed", "0") === "1",
     editingSentenceId: null,
+    editingNoteId: null,
     searchQuery: "",
     loopGapMs: 500,
     loopGapTimer: null,
     pollTimer: null,
     rafId: null,
+    pendingClickTimer: null,
     transcriptTab: "pdf",
     selectedAudioFile: null,
     selectedPdfFile: null,
     pausedAtSentenceEnd: false,
     lastSeekMs: 0,
+    translateJob: null,
+    settingsCache: null,
+    clearApiKeyPending: false,
+    clientId: getClientId(),
+    heartbeatTimer: null,
+    isShutDown: false,
+    confirmResolver: null,
   };
 
   // DOM helpers
@@ -43,6 +97,27 @@
     return document.body.classList.contains("theme-light")
       ? `background:${bg};color:var(--accent);`
       : `background:${bg};color:${fg};`;
+  }
+
+  function updateSpeakerBadgeStyles() {
+    document.querySelectorAll(".speaker-badge[data-speaker]").forEach((el) => {
+      el.setAttribute("style", speakerStyle(el.dataset.speaker || ""));
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
+
+  function projectInitial(title) {
+    const trimmed = String(title || "").trim();
+    if (!trimmed) return "L";
+    const chars = Array.from(trimmed);
+    return (chars[0] || "L").toUpperCase();
   }
 
   function formatTime(sec, withTenths = true) {
@@ -71,6 +146,70 @@
     }
   }
 
+  function cancelPendingSentenceClick() {
+    if (state.pendingClickTimer) {
+      clearTimeout(state.pendingClickTimer);
+      state.pendingClickTimer = null;
+    }
+  }
+
+  function hasTextSelectionIn(container) {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) return false;
+    if (!container) return true;
+    const anchor = sel.anchorNode;
+    const focus = sel.focusNode;
+    return (
+      (anchor && container.contains(anchor)) ||
+      (focus && container.contains(focus)) ||
+      (typeof sel.containsNode === "function" && sel.containsNode(container, true))
+    );
+  }
+
+  // Toast Notifications
+  function showToast(message, type = "info", duration = 3200) {
+    const container = $("toastContainer");
+    if (!container) return;
+    const toast = document.createElement("div");
+    toast.className = `toast toast-${type}`;
+    toast.textContent = message;
+    container.appendChild(toast);
+
+    const dismiss = () => {
+      toast.classList.add("toast-leave");
+      setTimeout(() => toast.remove(), 220);
+    };
+    const timer = setTimeout(dismiss, duration);
+    toast.addEventListener("click", () => {
+      clearTimeout(timer);
+      dismiss();
+    });
+  }
+
+  // Custom Confirm Dialog
+  function confirmDialog({ title = "确认操作", message = "", confirmText = "确定", danger = false }) {
+    return new Promise((resolve) => {
+      if (state.confirmResolver) {
+        state.confirmResolver(false);
+      }
+      state.confirmResolver = resolve;
+      $("confirmTitle").textContent = title;
+      $("confirmMessage").textContent = message;
+      const okBtn = $("confirmOkBtn");
+      okBtn.textContent = confirmText;
+      okBtn.className = danger ? "btn-danger" : "btn-primary";
+      $("confirmModal").classList.remove("hidden");
+      okBtn.focus();
+    });
+  }
+
+  function resolveConfirm(result) {
+    $("confirmModal").classList.add("hidden");
+    const resolver = state.confirmResolver;
+    state.confirmResolver = null;
+    if (resolver) resolver(result);
+  }
+
   // API Helpers
   async function apiJson(url, options = {}) {
     const res = await fetch(url, options);
@@ -78,11 +217,69 @@
       let msg = `请求失败 (${res.status})`;
       try {
         const data = await res.json();
-        if (data.detail) msg = data.detail;
+        if (data && data.detail) msg = data.detail;
       } catch (_) {}
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      throw err;
     }
     return res.json();
+  }
+
+  // Theme & Sidebar State
+  function syncThemeButton() {
+    const isLight = document.body.classList.contains("theme-light");
+    $("themeToggleBtn").textContent = isLight ? "☀️" : "🌙";
+    $("themeToggleBtn").title = isLight ? "切换到深色主题" : "切换到浅色主题";
+  }
+
+  function initTheme() {
+    const saved = readStorage("ls.theme");
+    const prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+    const isLight = saved ? saved === "light" : prefersLight;
+    document.body.classList.toggle("theme-light", isLight);
+    document.body.classList.toggle("theme-dark", !isLight);
+    syncThemeButton();
+  }
+
+  function isMobileViewport() {
+    return window.innerWidth <= 960;
+  }
+
+  function applySidebarCollapsedState() {
+    const sidebar = $("sidebar");
+    sidebar.classList.toggle("collapsed", state.sidebarCollapsed);
+    const collapseBtn = $("collapseSidebarBtn");
+    if (collapseBtn) {
+      collapseBtn.textContent = state.sidebarCollapsed ? "»" : "«";
+      collapseBtn.title = state.sidebarCollapsed ? "展开侧边栏 (⌘\\)" : "收起侧边栏 (⌘\\)";
+    }
+    $("toggleSidebarBtn").setAttribute("aria-expanded", String(!state.sidebarCollapsed));
+  }
+
+  function closeMobileDrawer() {
+    $("sidebar").classList.remove("open");
+    $("sidebarBackdrop").classList.add("hidden");
+  }
+
+  function toggleMobileDrawer() {
+    const isOpen = $("sidebar").classList.toggle("open");
+    $("sidebarBackdrop").classList.toggle("hidden", !isOpen);
+  }
+
+  function toggleDesktopSidebar() {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    writeStorage("ls.sidebarCollapsed", state.sidebarCollapsed ? "1" : "0");
+    applySidebarCollapsedState();
+    setTimeout(drawWaveform, 260);
+  }
+
+  function toggleSidebar() {
+    if (isMobileViewport()) {
+      toggleMobileDrawer();
+    } else {
+      toggleDesktopSidebar();
+    }
   }
 
   // Views switching
@@ -92,6 +289,24 @@
     $("lyricsStage").classList.toggle("hidden", viewName !== "player");
     $("playerDock").classList.toggle("hidden", viewName !== "player");
     $("playerTools").classList.toggle("hidden", viewName !== "player");
+  }
+
+  function resetToUploadView() {
+    stopPolling();
+    clearLoopTimer();
+    cancelBatchTranslate(true);
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+    state.currentProject = null;
+    state.spokenSentences = [];
+    state.activeSentenceId = null;
+    state.editingSentenceId = null;
+    state.editingNoteId = null;
+    showView("upload");
+    $("trackTitle").textContent = "欢迎使用 ListenSync";
+    $("trackSub").textContent = "上传 MP3 音频与 PDF 原文，像看歌词一样听听力、逐句精听";
+    renderProjectList();
   }
 
   // Library Sidebar
@@ -114,14 +329,16 @@
     for (const p of state.projects) {
       const item = document.createElement("div");
       item.className = "project-item" + (state.currentProject?.id === p.id ? " active" : "");
+      item.title = p.title;
       const statusBadge =
         p.status === "processing"
           ? "对齐中..."
           : p.status === "error"
-          ? "失败"
+          ? "对齐失败"
           : `${formatTime(p.duration, false)} · ${p.sentence_count}句`;
 
       item.innerHTML = `
+        <div class="project-rail-badge" aria-hidden="true">${escapeHtml(projectInitial(p.title))}</div>
         <div class="project-item-title">${escapeHtml(p.title)}</div>
         <div class="project-item-meta">
           <span>${statusBadge}</span>
@@ -131,26 +348,28 @@
 
       item.addEventListener("click", (e) => {
         if (e.target.closest(".project-delete-btn")) return;
-        $("sidebar").classList.remove("open");
+        closeMobileDrawer();
         openProject(p.id);
       });
 
       item.querySelector(".project-delete-btn").addEventListener("click", async (e) => {
         e.stopPropagation();
-        if (!confirm(`确定删除 "${p.title}" 吗？`)) return;
+        const ok = await confirmDialog({
+          title: "删除听力项目",
+          message: `确定删除「${p.title}」吗？音频、译文和笔记将一并移除且无法恢复。`,
+          confirmText: "删除",
+          danger: true,
+        });
+        if (!ok) return;
         try {
           await apiJson(`/api/projects/${p.id}`, { method: "DELETE" });
           if (state.currentProject?.id === p.id) {
-            audio.pause();
-            audio.src = "";
-            state.currentProject = null;
-            showView("upload");
-            $("trackTitle").textContent = "欢迎使用 ListenSync";
-            $("trackSub").textContent = "上传 MP3 音频与 PDF 原文，像看歌词一样听听力、逐句精听";
+            resetToUploadView();
           }
           await loadProjectList();
+          showToast("项目已删除", "success");
         } catch (err) {
-          alert(err.message || "删除失败");
+          showToast(err.message || "删除失败", "error");
         }
       });
 
@@ -158,23 +377,31 @@
     }
   }
 
-  function escapeHtml(str) {
-    return String(str ?? "")
-      .replaceAll("&", "&amp;")
-      .replaceAll("<", "&lt;")
-      .replaceAll(">", "&gt;")
-      .replaceAll('"', "&quot;");
-  }
-
   // Open & Render Project
   async function openProject(projectId) {
+    closeOpenNoteEditorIfAny(null);
     stopPolling();
     clearLoopTimer();
+    cancelBatchTranslate(true);
     state.soloOverride = null;
     state.pausedAtSentenceEnd = false;
     state.editingSentenceId = null;
+    state.editingNoteId = null;
 
-    const proj = await apiJson(`/api/projects/${projectId}`);
+    let proj;
+    try {
+      proj = await apiJson(`/api/projects/${projectId}`);
+    } catch (err) {
+      if (err.status === 404) {
+        showToast("该项目不存在或已被删除，已刷新听力库", "warn");
+        resetToUploadView();
+        await loadProjectList();
+        return;
+      }
+      showToast(err.message || "无法加载听力项目", "error");
+      return;
+    }
+
     state.currentProject = proj;
     renderProjectList();
 
@@ -194,7 +421,6 @@
       return;
     }
 
-    // Ready -> Setup Player
     loadReadyProject(proj);
   }
 
@@ -232,6 +458,12 @@
           loadReadyProject(proj);
         }
       } catch (err) {
+        if (err.status === 404) {
+          showToast("该项目已被删除", "warn");
+          resetToUploadView();
+          loadProjectList();
+          return;
+        }
         pollProjectStatus(projectId);
       }
     }, 800);
@@ -252,6 +484,7 @@
     $("totalTimeLabel").textContent = formatTime(proj.duration || 0);
     $("currentTimeLabel").textContent = "00:00.0";
     updateSentenceCounter();
+    syncTranslationToggleUi();
 
     renderLyrics();
     drawWaveform();
@@ -265,18 +498,267 @@
     $("sentenceCounter").textContent = `第 ${num} / ${total} 句`;
   }
 
+  function syncTranslationToggleUi() {
+    const list = $("lyricsList");
+    if (list) {
+      list.classList.toggle("hide-translations", !state.showTranslation);
+    }
+    const toggleBtn = $("toggleTranslationBtn");
+    if (toggleBtn) {
+      toggleBtn.textContent = state.showTranslation ? "隐藏译文" : "显示译文";
+    }
+  }
+
+  function updateRowTranslationDom(sentenceId, translation) {
+    const row = document.querySelector(`.lyric-row[data-id="${sentenceId}"]`);
+    if (!row) return;
+    const body = row.querySelector(".lyric-body");
+    if (!body) return;
+    let transEl = body.querySelector(".lyric-translation");
+    const text = (translation || "").trim();
+    if (!text) {
+      if (transEl) transEl.remove();
+      return;
+    }
+    if (!transEl) {
+      transEl = document.createElement("div");
+      transEl.className = "lyric-translation";
+      body.appendChild(transEl);
+    }
+    transEl.textContent = text;
+  }
+
+  function updateSoloButtonStates() {
+    const list = $("lyricsList");
+    if (list) {
+      list.classList.toggle("mode-continuous", state.playMode === "continuous");
+    }
+    document.querySelectorAll(".lyric-row").forEach((row) => {
+      const sid = Number(row.dataset.id);
+      const isSoloOnce = state.soloOverride?.id === sid && state.soloOverride?.mode === "once";
+      const isSoloLoop =
+        (state.soloOverride?.id === sid && state.soloOverride?.mode === "loop") ||
+        (state.playMode === "loop" && state.activeSentenceId === sid && !state.soloOverride);
+      const soloBtn = row.querySelector(".btn-solo");
+      const loopBtn = row.querySelector(".btn-loop");
+      if (soloBtn) soloBtn.classList.toggle("solo-active", isSoloOnce);
+      if (loopBtn) loopBtn.classList.toggle("solo-active", isSoloLoop);
+      row.classList.toggle("has-active-action", isSoloOnce || isSoloLoop || state.editingNoteId === sid || state.editingSentenceId === sid);
+    });
+  }
+
+  // Note Rendering & Autosave (Local DOM update, NO full renderLyrics)
+  function updateRowNoteBadge(row, sentence) {
+    const hasNote = Boolean(sentence.note && sentence.note.trim());
+    const idxEl = row.querySelector(".lyric-idx");
+    if (idxEl) {
+      let badge = idxEl.querySelector(".note-indicator");
+      if (hasNote && !badge) {
+        badge = document.createElement("span");
+        badge.className = "note-indicator";
+        badge.title = "此句有笔记";
+        badge.textContent = "📝";
+        idxEl.appendChild(badge);
+      } else if (!hasNote && badge) {
+        badge.remove();
+      }
+    }
+    const noteBtn = row.querySelector(".btn-note");
+    if (noteBtn) {
+      noteBtn.classList.toggle("has-note", hasNote);
+      noteBtn.classList.toggle("note-open", state.editingNoteId === sentence.id);
+    }
+    const isSolo =
+      (state.soloOverride?.id === sentence.id) ||
+      (state.playMode === "loop" && state.activeSentenceId === sentence.id && !state.soloOverride);
+    row.classList.toggle(
+      "has-active-action",
+      isSolo || state.editingNoteId === sentence.id || state.editingSentenceId === sentence.id
+    );
+  }
+
+  function autoResizeTextarea(el) {
+    el.style.height = "auto";
+    el.style.height = `${Math.max(54, el.scrollHeight)}px`;
+  }
+
+  function closeOpenNoteEditorIfAny(exceptId = null) {
+    if (state.editingNoteId == null || state.editingNoteId === exceptId) return;
+    const prevId = state.editingNoteId;
+    const prevRow = document.querySelector(`.lyric-row[data-id="${prevId}"]`);
+    const prevSent = state.currentProject?.sentences?.find((x) => x.id === prevId);
+    if (prevRow && typeof prevRow._flushNoteSave === "function") {
+      if (prevSent && typeof prevRow._currentNoteValue === "function") {
+        prevSent.note = prevRow._currentNoteValue().trim();
+      }
+      prevRow._flushNoteSave();
+    }
+    state.editingNoteId = null;
+    if (prevRow && prevSent) {
+      renderRowNoteSlot(prevRow, prevSent, false);
+    }
+  }
+
+  function renderRowNoteSlot(row, sentence, focusEditor = false) {
+    const slot = row.querySelector(".lyric-note-slot");
+    if (!slot) return;
+    slot.innerHTML = "";
+    row._flushNoteSave = null;
+
+    const isEditing = state.editingNoteId === sentence.id;
+    const noteText = (sentence.note || "").trim();
+
+    if (isEditing) {
+      const editor = document.createElement("div");
+      editor.className = "note-editor";
+      editor.innerHTML = `
+        <textarea class="note-textarea" placeholder="记下生词、连读、表达或错题笔记..."></textarea>
+        <div class="note-editor-footer">
+          <span class="note-save-status">${noteText ? "已保存" : "输入后自动保存"}</span>
+          <div class="note-editor-actions">
+            <span>⌘↵ 保存 · Esc 关闭</span>
+            <button type="button" class="mini-btn note-done-btn">完成</button>
+          </div>
+        </div>
+      `;
+      const textarea = editor.querySelector(".note-textarea");
+      const statusEl = editor.querySelector(".note-save-status");
+      const doneBtn = editor.querySelector(".note-done-btn");
+
+      textarea.value = sentence.note || "";
+      let lastSaved = (sentence.note || "").trim();
+      let debounceTimer = null;
+      let saveSeq = 0;
+
+      const clearDebounce = () => {
+        if (debounceTimer) {
+          clearTimeout(debounceTimer);
+          debounceTimer = null;
+        }
+      };
+
+      const performSave = async (rawValue) => {
+        clearDebounce();
+        const trimmed = rawValue.trim();
+        if (trimmed === lastSaved) {
+          statusEl.textContent = trimmed ? "已保存 ✓" : "";
+          statusEl.className = "note-save-status" + (trimmed ? " saved" : "");
+          return;
+        }
+        const seq = ++saveSeq;
+        statusEl.textContent = "保存中...";
+        statusEl.className = "note-save-status";
+        try {
+          const updated = await patchSentence(sentence.id, { note: rawValue }, { rerender: false });
+          if (seq !== saveSeq) return;
+          sentence.note = updated.note || "";
+          lastSaved = (updated.note || "").trim();
+          statusEl.textContent = lastSaved ? "已保存 ✓" : "已清空 ✓";
+          statusEl.className = "note-save-status saved";
+          updateRowNoteBadge(row, sentence);
+        } catch (err) {
+          if (seq !== saveSeq) return;
+          statusEl.textContent = "保存失败";
+          statusEl.className = "note-save-status error";
+          showToast(err.message || "保存笔记失败", "error");
+        }
+      };
+
+      row._flushNoteSave = () => performSave(textarea.value);
+      row._currentNoteValue = () => textarea.value;
+
+      const closeEditor = async () => {
+        await performSave(textarea.value);
+        if (state.editingNoteId === sentence.id) {
+          state.editingNoteId = null;
+          renderRowNoteSlot(row, sentence, false);
+          if (state.notesOnly && !(sentence.note && sentence.note.trim())) {
+            renderLyrics();
+          }
+        }
+      };
+
+      textarea.addEventListener("input", () => {
+        autoResizeTextarea(textarea);
+        statusEl.textContent = "待保存...";
+        statusEl.className = "note-save-status";
+        clearDebounce();
+        debounceTimer = setTimeout(() => {
+          performSave(textarea.value);
+        }, 800);
+      });
+
+      textarea.addEventListener("blur", () => {
+        performSave(textarea.value);
+      });
+
+      textarea.addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeEditor();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeEditor();
+        }
+      });
+
+      doneBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeEditor();
+      });
+
+      slot.appendChild(editor);
+      autoResizeTextarea(textarea);
+      if (focusEditor) {
+        textarea.focus();
+        textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      }
+    } else if (noteText) {
+      const card = document.createElement("div");
+      card.className = "lyric-note-card";
+      card.title = "点击编辑笔记";
+      card.textContent = noteText;
+
+      let ndX = 0;
+      let ndY = 0;
+      card.addEventListener("mousedown", (e) => {
+        ndX = e.clientX;
+        ndY = e.clientY;
+      });
+      card.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (Math.hypot(e.clientX - ndX, e.clientY - ndY) > 4) return;
+        if (e.detail > 1 || hasTextSelectionIn(card)) return;
+        closeOpenNoteEditorIfAny(sentence.id);
+        state.editingNoteId = sentence.id;
+        renderRowNoteSlot(row, sentence, true);
+      });
+
+      slot.appendChild(card);
+    }
+
+    updateRowNoteBadge(row, sentence);
+  }
+
   // Lyrics Rendering
   function renderLyrics() {
     const container = $("lyricsList");
     const sentences = state.currentProject?.sentences || [];
     const q = state.searchQuery.trim().toLowerCase();
     container.innerHTML = "";
+    container.classList.toggle("mode-continuous", state.playMode === "continuous");
+    container.classList.toggle("blind-mode", state.blindMode);
+    container.classList.toggle("hide-translations", !state.showTranslation);
 
     let spokenOrdinal = 0;
     let lastSpeaker = "";
+    let renderedCount = 0;
 
     for (const s of sentences) {
       if (s.kind === "header") {
+        if (state.notesOnly) continue;
         const div = document.createElement("div");
         div.className = "section-divider";
         div.textContent = s.text;
@@ -290,49 +772,104 @@
       }
 
       spokenOrdinal += 1;
-      const isMatch = !q || s.text.toLowerCase().includes(q) || (s.speaker && s.speaker.toLowerCase().includes(q));
+      const hasNote = Boolean(s.note && s.note.trim());
+      if (state.notesOnly && !hasNote && state.editingNoteId !== s.id) {
+        lastSpeaker = s.speaker || "";
+        continue;
+      }
+
+      const isMatch =
+        !q ||
+        (s.text && s.text.toLowerCase().includes(q)) ||
+        (s.speaker && s.speaker.toLowerCase().includes(q)) ||
+        (s.translation && s.translation.toLowerCase().includes(q)) ||
+        (s.note && s.note.toLowerCase().includes(q));
+
       const row = document.createElement("div");
-      row.className = "lyric-row" + (s.id === state.activeSentenceId ? " active" : "") + (isMatch ? "" : " search-dim");
+      const isSoloOnce = state.soloOverride?.id === s.id && state.soloOverride?.mode === "once";
+      const isSoloLoop =
+        (state.soloOverride?.id === s.id && state.soloOverride?.mode === "loop") ||
+        (state.playMode === "loop" && state.activeSentenceId === s.id && !state.soloOverride);
+      const hasActiveAction =
+        isSoloOnce || isSoloLoop || state.editingNoteId === s.id || state.editingSentenceId === s.id;
+
+      row.className =
+        "lyric-row" +
+        (s.id === state.activeSentenceId ? " active" : "") +
+        (isMatch ? "" : " search-dim") +
+        (hasActiveAction ? " has-active-action" : "");
       row.dataset.id = String(s.id);
 
       const showSpeaker = s.speaker && s.speaker !== lastSpeaker;
       lastSpeaker = s.speaker || "";
       const lowConf = (s.confidence ?? 1) < 0.35;
-
-      const isSoloOnce = state.soloOverride?.id === s.id && state.soloOverride?.mode === "once";
-      const isSoloLoop =
-        (state.soloOverride?.id === s.id && state.soloOverride?.mode === "loop") ||
-        (state.playMode === "loop" && state.activeSentenceId === s.id && !state.soloOverride);
+      const transText = (s.translation || "").trim();
 
       row.innerHTML = `
         <div class="lyric-time-col">
           <span class="lyric-idx">#${String(spokenOrdinal).padStart(2, "0")}${
             lowConf ? '<span class="conf-dot" title="自动插值边界，可点击右侧微调"></span>' : ""
-          }</span>
+          }${hasNote ? '<span class="note-indicator" title="此句有笔记">📝</span>' : ""}</span>
           <span class="lyric-time">${formatTime(s.start)}</span>
         </div>
         <div class="lyric-body">
           ${
             showSpeaker
-              ? `<div class="speaker-badge" style="${speakerStyle(s.speaker)}">${escapeHtml(s.speaker)}</div>`
+              ? `<div class="speaker-badge" data-speaker="${escapeHtml(s.speaker)}" style="${speakerStyle(s.speaker)}">${escapeHtml(s.speaker)}</div>`
               : ""
           }
           <div class="lyric-text">${escapeHtml(s.text)}</div>
+          ${transText ? `<div class="lyric-translation">${escapeHtml(transText)}</div>` : ""}
         </div>
         <div class="lyric-actions">
-          <button class="mini-btn btn-solo ${isSoloOnce ? "solo-active" : ""}" title="仅播放这一句，播完自动暂停">▶ 单句</button>
-          <button class="mini-btn btn-loop ${isSoloLoop ? "solo-active" : ""}" title="单句循环听这一句">🔁 循环</button>
-          <button class="mini-btn btn-edit" title="微调开始/结束时间或修改文本">✎</button>
+          <button type="button" class="pill-btn btn-solo ${isSoloOnce ? "solo-active" : ""}" title="仅播放这一句，播完自动暂停">▶</button>
+          <button type="button" class="pill-btn btn-loop ${isSoloLoop ? "solo-active" : ""}" title="单句循环听这一句">🔁</button>
+          <button type="button" class="pill-btn btn-translate" title="翻译 / 重新翻译此句">译</button>
+          <button type="button" class="pill-btn btn-note ${hasNote ? "has-note" : ""} ${state.editingNoteId === s.id ? "note-open" : ""}" title="添加 / 编辑笔记">📝</button>
+          <button type="button" class="pill-btn btn-edit" title="微调开始/结束时间或修改文本">✎</button>
         </div>
+        <div class="lyric-note-slot"></div>
       `;
 
-      // Clicking the sentence body
-      row.querySelector(".lyric-body").addEventListener("click", () => {
-        if (state.blindMode) {
-          row.classList.toggle("revealed");
-        }
-        onSentenceClicked(s);
+      // Selection-safe sentence click handling
+      const bodyEl = row.querySelector(".lyric-body");
+      let downX = 0;
+      let downY = 0;
+
+      bodyEl.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        downX = e.clientX;
+        downY = e.clientY;
+        cancelPendingSentenceClick();
       });
+
+      bodyEl.addEventListener("dblclick", () => {
+        cancelPendingSentenceClick();
+      });
+
+      bodyEl.addEventListener("click", (e) => {
+        if (e.button !== 0) return;
+        const dist = Math.hypot(e.clientX - downX, e.clientY - downY);
+        if (dist > 4 || e.detail > 1 || hasTextSelectionIn(row)) {
+          cancelPendingSentenceClick();
+          return;
+        }
+        cancelPendingSentenceClick();
+        state.pendingClickTimer = setTimeout(() => {
+          state.pendingClickTimer = null;
+          if (hasTextSelectionIn(row)) return;
+          if (state.blindMode) {
+            row.classList.toggle("revealed");
+          }
+          onSentenceClicked(s);
+        }, 220);
+      });
+
+      // Prevent note interactions from bubbling into playback
+      const noteSlot = row.querySelector(".lyric-note-slot");
+      noteSlot.addEventListener("mousedown", (e) => e.stopPropagation());
+      noteSlot.addEventListener("click", (e) => e.stopPropagation());
+      noteSlot.addEventListener("dblclick", (e) => e.stopPropagation());
 
       // Solo play once
       row.querySelector(".btn-solo").addEventListener("click", (e) => {
@@ -345,9 +882,28 @@
         e.stopPropagation();
         if (state.soloOverride?.id === s.id && state.soloOverride?.mode === "loop") {
           state.soloOverride = null;
-          renderLyrics();
+          updateSoloButtonStates();
         } else {
           playSentenceSolo(s, "loop");
+        }
+      });
+
+      // Translate single sentence
+      const transBtn = row.querySelector(".btn-translate");
+      transBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        translateSingleSentence(s, transBtn);
+      });
+
+      // Toggle note editor (local update only)
+      row.querySelector(".btn-note").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.editingNoteId === s.id) {
+          closeOpenNoteEditorIfAny(null);
+        } else {
+          closeOpenNoteEditorIfAny(s.id);
+          state.editingNoteId = s.id;
+          renderRowNoteSlot(row, s, true);
         }
       });
 
@@ -358,17 +914,29 @@
         renderLyrics();
       });
 
+      renderRowNoteSlot(row, s, false);
+
       if (state.editingSentenceId === s.id) {
         row.appendChild(buildSentenceEditor(s));
       }
 
       container.appendChild(row);
+      renderedCount += 1;
+    }
+
+    if (renderedCount === 0) {
+      const empty = document.createElement("div");
+      empty.className = "lyrics-empty-state";
+      empty.textContent = state.notesOnly ? "当前还没有记过笔记的句子，点击任意句子右侧 📝 开始记录。" : "暂无可显示的句子。";
+      container.appendChild(empty);
     }
   }
 
   function buildSentenceEditor(s) {
     const box = document.createElement("div");
     box.className = "sentence-editor";
+    box.addEventListener("click", (e) => e.stopPropagation());
+    box.addEventListener("mousedown", (e) => e.stopPropagation());
     box.innerHTML = `
       <textarea class="editor-text">${escapeHtml(s.text)}</textarea>
       <div class="editor-controls">
@@ -395,15 +963,23 @@
       btn.addEventListener("click", async () => {
         const [field, deltaStr] = btn.dataset.nudge.split(":");
         const nextVal = Math.max(0, Number(s[field]) + parseFloat(deltaStr));
-        const updated = await patchSentence(s.id, { [field]: nextVal });
-        playSentenceSolo(updated, "once");
+        try {
+          const updated = await patchSentence(s.id, { [field]: nextVal });
+          playSentenceSolo(updated, "once");
+        } catch (err) {
+          showToast(err.message || "微调时间失败", "error");
+        }
       });
     });
 
     box.querySelectorAll("[data-set-now]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const field = btn.dataset.setNow;
-        await patchSentence(s.id, { [field]: audio.currentTime });
+        try {
+          await patchSentence(s.id, { [field]: audio.currentTime });
+        } catch (err) {
+          showToast(err.message || "更新时间失败", "error");
+        }
       });
     });
 
@@ -413,13 +989,21 @@
 
     box.querySelector('[data-action="save"]').addEventListener("click", async () => {
       const txt = box.querySelector(".editor-text").value.trim();
-      if (txt) await patchSentence(s.id, { text: txt });
+      if (!txt) return;
+      try {
+        await patchSentence(s.id, { text: txt });
+        showToast("句子文本已保存", "success");
+      } catch (err) {
+        showToast(err.message || "保存文本失败", "error");
+      }
     });
 
     function applyUpdatedSentences(sentences) {
       state.currentProject.sentences = sentences;
       state.spokenSentences = sentences.filter((x) => x.kind !== "header");
       state.editingSentenceId = null;
+      state.editingNoteId = null;
+      updateSentenceCounter();
       renderLyrics();
       drawWaveform();
     }
@@ -436,8 +1020,9 @@
           body: JSON.stringify({ split_index: mid }),
         });
         applyUpdatedSentences(res.sentences);
+        showToast("已拆分为两句", "success");
       } catch (err) {
-        alert(err.message || "拆分句子失败");
+        showToast(err.message || "拆分句子失败", "error");
       }
     });
 
@@ -447,15 +1032,16 @@
           method: "POST",
         });
         applyUpdatedSentences(res.sentences);
+        showToast("已与下一句合并", "success");
       } catch (err) {
-        alert(err.message || "合并句子失败");
+        showToast(err.message || "合并句子失败", "error");
       }
     });
 
     return box;
   }
 
-  async function patchSentence(sentenceId, body) {
+  async function patchSentence(sentenceId, body, { rerender = true } = {}) {
     const updated = await apiJson(`/api/projects/${state.currentProject.id}/sentences/${sentenceId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -465,9 +1051,182 @@
     const idx = list.findIndex((x) => x.id === sentenceId);
     if (idx >= 0) list[idx] = updated;
     state.spokenSentences = list.filter((x) => x.kind !== "header");
-    renderLyrics();
-    drawWaveform();
+    if (rerender) {
+      renderLyrics();
+      drawWaveform();
+    }
     return updated;
+  }
+
+  // Translation Logic
+  function cancelBatchTranslate(silent = false) {
+    if (!state.translateJob) return;
+    state.translateJob.cancelled = true;
+    try {
+      state.translateJob.controller.abort();
+    } catch (_) {}
+    state.translateJob = null;
+    $("translateProgressBar").classList.add("hidden");
+    if (!silent) {
+      showToast("已取消批量翻译", "info");
+    }
+  }
+
+  async function translateSingleSentence(sentence, btnEl) {
+    if (!state.currentProject) return;
+    const pid = state.currentProject.id;
+    const origLabel = btnEl ? btnEl.textContent : "译";
+    if (btnEl) {
+      btnEl.classList.add("loading");
+      btnEl.textContent = "…";
+    }
+    try {
+      const res = await apiJson(`/api/projects/${pid}/translate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sentence_ids: [sentence.id], force: true }),
+      });
+      if (state.currentProject?.id !== pid) return;
+      const live = state.currentProject.sentences.find((x) => x.id === sentence.id);
+      const t = res.translations?.[String(sentence.id)];
+      if (t) {
+        if (live) live.translation = t;
+        sentence.translation = t;
+        if (!state.showTranslation) {
+          state.showTranslation = true;
+          writeStorage("ls.showTranslation", "1");
+          syncTranslationToggleUi();
+        }
+        updateRowTranslationDom(sentence.id, t);
+      }
+    } catch (err) {
+      if (err.status === 400) {
+        showToast(err.message || "请先在设置中配置翻译 API", "warn");
+        openSettingsModal();
+      } else {
+        showToast(err.message || "单句翻译失败", "error");
+      }
+    } finally {
+      if (btnEl) {
+        btnEl.classList.remove("loading");
+        btnEl.textContent = origLabel;
+      }
+    }
+  }
+
+  async function startBatchTranslate(force) {
+    if (!state.currentProject) return;
+    if (state.translateJob) {
+      showToast("正在进行批量翻译，请等待完成或点击取消", "warn");
+      return;
+    }
+
+    const pid = state.currentProject.id;
+    const targets = state.spokenSentences.filter((s) => force || !(s.translation && s.translation.trim()));
+    if (!targets.length) {
+      showToast("当前所有句子均已翻译", "info");
+      return;
+    }
+
+    if (!state.showTranslation) {
+      state.showTranslation = true;
+      writeStorage("ls.showTranslation", "1");
+      syncTranslationToggleUi();
+    }
+
+    const total = targets.length;
+    let completed = 0;
+    const controller = new AbortController();
+    const job = { projectId: pid, cancelled: false, controller };
+    state.translateJob = job;
+
+    const bar = $("translateProgressBar");
+    const progressText = $("translateProgressText");
+    progressText.textContent = `翻译中 0/${total}`;
+    bar.classList.remove("hidden");
+
+    try {
+      for (let i = 0; i < targets.length; i += TRANSLATE_BATCH_SIZE) {
+        if (job.cancelled || state.currentProject?.id !== pid) break;
+        const batch = targets.slice(i, i + TRANSLATE_BATCH_SIZE);
+        const ids = batch.map((s) => s.id);
+        const res = await apiJson(`/api/projects/${pid}/translate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sentence_ids: ids, force }),
+          signal: controller.signal,
+        });
+        if (job.cancelled || state.currentProject?.id !== pid) break;
+
+        const map = res.translations || {};
+        for (const s of batch) {
+          const translated = map[String(s.id)];
+          if (translated) {
+            const live = state.currentProject.sentences.find((x) => x.id === s.id);
+            if (live) live.translation = translated;
+            s.translation = translated;
+            updateRowTranslationDom(s.id, translated);
+          }
+        }
+        completed = Math.min(total, i + batch.length);
+        progressText.textContent = `翻译中 ${completed}/${total}`;
+      }
+
+      if (!job.cancelled && state.currentProject?.id === pid) {
+        showToast(`已完成 ${completed} 句翻译`, "success");
+      }
+    } catch (err) {
+      if (job.cancelled || err.name === "AbortError") {
+        // Already handled by cancelBatchTranslate
+      } else if (err.status === 400) {
+        showToast(err.message || "请先在设置中配置翻译 API", "warn");
+        openSettingsModal();
+      } else {
+        showToast(err.message || "批量翻译失败", "error", 4500);
+      }
+    } finally {
+      if (state.translateJob === job) {
+        state.translateJob = null;
+      }
+      bar.classList.add("hidden");
+    }
+  }
+
+  // Translation Settings Modal
+  function detectPreset(baseUrl) {
+    const norm = String(baseUrl || "").trim().replace(/\/+$/, "");
+    for (const [key, cfg] of Object.entries(PROVIDER_PRESETS)) {
+      if (cfg.base_url === norm) return key;
+    }
+    return "custom";
+  }
+
+  async function openSettingsModal() {
+    $("settingsTestResult").classList.add("hidden");
+    state.clearApiKeyPending = false;
+    $("settingsApiKey").value = "";
+    try {
+      const cfg = await apiJson("/api/settings");
+      state.settingsCache = cfg;
+      $("settingsBaseUrl").value = cfg.base_url || "";
+      $("settingsModel").value = cfg.model || "";
+      $("settingsTargetLang").value = cfg.target_lang || "简体中文";
+      $("settingsPreset").value = detectPreset(cfg.base_url);
+      if (cfg.has_api_key) {
+        $("settingsApiKey").placeholder = `已保存 ${cfg.api_key_hint || "••••"}（留空保持不变）`;
+        $("clearApiKeyBtn").classList.remove("hidden");
+      } else {
+        $("settingsApiKey").placeholder = "输入 API Key (sk-...)";
+        $("clearApiKeyBtn").classList.add("hidden");
+      }
+    } catch (err) {
+      showToast(err.message || "读取设置失败", "error");
+    }
+    $("settingsModal").classList.remove("hidden");
+  }
+
+  function closeSettingsModal() {
+    $("settingsModal").classList.add("hidden");
   }
 
   // Playback Logic
@@ -479,6 +1238,7 @@
     if (state.playMode === "continuous") {
       state.soloOverride = null;
       setActiveSentence(sentence.id, true);
+      updateSoloButtonStates();
       seekAndPlayTime(sentence.start);
     } else if (state.playMode === "single") {
       playSentenceSolo(sentence, "once");
@@ -499,7 +1259,7 @@
       mode,
     };
     setActiveSentence(sentence.id, true);
-    renderLyrics();
+    updateSoloButtonStates();
     seekAndPlayTime(sentence.start);
   }
 
@@ -521,6 +1281,7 @@
       document.querySelectorAll(".lyric-row.active").forEach((el) => el.classList.remove("active"));
       const row = document.querySelector(`.lyric-row[data-id="${id}"]`);
       if (row) row.classList.add("active");
+      updateSoloButtonStates();
     }
 
     if (scrollIfAuto && state.autoScroll && !state.userScrolling) {
@@ -539,7 +1300,6 @@
   function findSentenceAtTime(t) {
     const list = state.spokenSentences;
     if (!list.length) return null;
-    // Binary search for last sentence with start <= t + 0.04
     let lo = 0;
     let hi = list.length - 1;
     let best = list[0];
@@ -564,7 +1324,6 @@
         $("currentTimeLabel").textContent = formatTime(t);
 
         if (!audio.paused && !audio.seeking && performance.now() - state.lastSeekMs > 90) {
-          // Determine active boundary enforcement
           const activeTarget =
             state.soloOverride ||
             (state.playMode !== "continuous"
@@ -591,18 +1350,16 @@
                   audio.currentTime = activeTarget.start;
                 }
               } else {
-                // Single play finished
                 audio.pause();
                 audio.currentTime = activeTarget.end;
                 state.soloOverride = null;
                 state.pausedAtSentenceEnd = true;
                 $("pauseCue").classList.remove("hidden");
                 updatePlayButton();
-                renderLyrics();
+                updateSoloButtonStates();
               }
             }
           } else {
-            // Continuous mode -> update active sentence automatically
             const s = findSentenceAtTime(t);
             if (s && s.id !== state.activeSentenceId) {
               setActiveSentence(s.id, true);
@@ -633,7 +1390,6 @@
     }
 
     $("pauseCue").classList.add("hidden");
-    // In single-sentence mode, if paused right at end of sentence, advance to next sentence on Space
     if (state.playMode === "single" && state.pausedAtSentenceEnd) {
       state.pausedAtSentenceEnd = false;
       jumpRelativeSentence(1);
@@ -646,7 +1402,6 @@
         findSentenceAtTime(audio.currentTime || 0) ||
         state.spokenSentences[0];
       if (cur) {
-        // If currentTime is outside cur bounds, start from cur.start
         if (audio.currentTime < cur.start - 0.05 || audio.currentTime >= cur.end - 0.05) {
           audio.currentTime = cur.start;
         }
@@ -694,10 +1449,10 @@
       btn.classList.toggle("active", btn.dataset.mode === mode);
     });
     $("loopGapSelect").classList.toggle("hidden", mode !== "loop");
-    renderLyrics();
+    updateSoloButtonStates();
   }
 
-  // Waveform Canvas
+  // Waveform Canvas (Theme-aware via CSS custom properties)
   function drawWaveform() {
     const canvas = $("waveformCanvas");
     const wrap = $("waveformWrap");
@@ -714,6 +1469,13 @@
       canvas.height = Math.floor(h * dpr);
     }
 
+    const styles = getComputedStyle(document.body);
+    const activeSpanColor = styles.getPropertyValue("--wf-active-span").trim() || "rgba(99, 102, 241, 0.22)";
+    const tickColor = styles.getPropertyValue("--wf-tick").trim() || "rgba(148, 163, 184, 0.24)";
+    const playedColor = styles.getPropertyValue("--wf-played").trim() || "#22d3ee";
+    const unplayedColor = styles.getPropertyValue("--wf-unplayed").trim() || "rgba(148, 163, 184, 0.36)";
+    const cursorColor = styles.getPropertyValue("--wf-cursor").trim() || "#ffffff";
+
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
@@ -727,12 +1489,12 @@
     if (activeSent) {
       const x0 = (activeSent.start / dur) * w;
       const x1 = (activeSent.end / dur) * w;
-      ctx.fillStyle = "rgba(99, 102, 241, 0.18)";
+      ctx.fillStyle = activeSpanColor;
       ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
     }
 
     // Sentence boundary ticks
-    ctx.fillStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.fillStyle = tickColor;
     for (const s of state.spokenSentences) {
       const sx = (s.start / dur) * w;
       ctx.fillRect(sx, 0, 1, 6);
@@ -741,7 +1503,7 @@
 
     // Waveform bars
     const peaks = proj.waveform && proj.waveform.length ? proj.waveform : new Array(160).fill(0.35);
-    const barCount = Math.min(peaks.length, Math.floor(w / 3));
+    const barCount = Math.min(peaks.length, Math.max(1, Math.floor(w / 3)));
     const step = w / barCount;
     const barW = Math.max(1.5, step * 0.62);
 
@@ -752,14 +1514,90 @@
       const x = i * step;
       const y = (h - barH) / 2;
       const isPlayed = i / barCount <= curRatio;
-      ctx.fillStyle = isPlayed ? "#22d3ee" : "rgba(148, 163, 184, 0.38)";
+      ctx.fillStyle = isPlayed ? playedColor : unplayedColor;
       ctx.fillRect(x, y, barW, barH);
     }
 
     // Playhead cursor
     const px = curRatio * w;
-    ctx.fillStyle = "#ffffff";
+    ctx.fillStyle = cursorColor;
     ctx.fillRect(px - 1, 0, 2, h);
+  }
+
+  // Heartbeat & Lifecycle Auto-Exit
+  function sendHeartbeat() {
+    if (state.isShutDown) return;
+    fetch("/api/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: state.clientId }),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  function startHeartbeat() {
+    sendHeartbeat();
+    state.heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_INTERVAL_MS);
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        sendHeartbeat();
+      }
+    });
+
+    window.addEventListener("pagehide", () => {
+      if (state.isShutDown) return;
+      const payload = JSON.stringify({ client_id: state.clientId });
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon("/api/client-closed", payload);
+      } else {
+        fetch("/api/client-closed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payload,
+          keepalive: true,
+        }).catch(() => {});
+      }
+    });
+  }
+
+  async function requestShutdown() {
+    const ok = await confirmDialog({
+      title: "退出 ListenSync",
+      message: "确定要退出程序吗？退出后将安全停止本地服务进程。",
+      confirmText: "退出程序",
+      danger: true,
+    });
+    if (!ok) return;
+
+    state.isShutDown = true;
+    if (state.heartbeatTimer) {
+      clearInterval(state.heartbeatTimer);
+      state.heartbeatTimer = null;
+    }
+    stopPolling();
+    clearLoopTimer();
+    cancelBatchTranslate(true);
+    audio.pause();
+
+    try {
+      await fetch("/api/shutdown", { method: "POST" });
+    } catch (_) {}
+
+    $("shutdownOverlay").classList.remove("hidden");
+  }
+
+  function closeAllDropdowns() {
+    $("exportDropdown").classList.add("hidden");
+    $("translateDropdown").classList.add("hidden");
+  }
+
+  function hasOpenModal() {
+    return (
+      !$("realignModal").classList.contains("hidden") ||
+      !$("settingsModal").classList.contains("hidden") ||
+      !$("confirmModal").classList.contains("hidden")
+    );
   }
 
   // Event Bindings
@@ -767,22 +1605,146 @@
     // Theme toggle
     $("themeToggleBtn").addEventListener("click", () => {
       const isLight = document.body.classList.toggle("theme-light");
-      $("themeToggleBtn").textContent = isLight ? "☀️" : "🌙";
-      renderLyrics();
+      document.body.classList.toggle("theme-dark", !isLight);
+      writeStorage("ls.theme", isLight ? "light" : "dark");
+      syncThemeButton();
+      updateSpeakerBadgeStyles();
+      drawWaveform();
     });
 
-    $("toggleSidebarBtn").addEventListener("click", () => {
-      $("sidebar").classList.toggle("open");
+    // Sidebar controls
+    $("toggleSidebarBtn").addEventListener("click", toggleSidebar);
+    $("collapseSidebarBtn").addEventListener("click", toggleDesktopSidebar);
+    $("sidebarBackdrop").addEventListener("click", closeMobileDrawer);
+    $("sidebar").addEventListener("transitionend", (e) => {
+      if (e.propertyName === "width") drawWaveform();
+    });
+
+    // Settings & Shutdown buttons
+    $("settingsBtn").addEventListener("click", () => {
+      closeMobileDrawer();
+      openSettingsModal();
+    });
+    $("shutdownBtn").addEventListener("click", () => {
+      closeMobileDrawer();
+      requestShutdown();
     });
 
     $("newProjectBtn").addEventListener("click", () => {
+      closeOpenNoteEditorIfAny(null);
       stopPolling();
       clearLoopTimer();
+      cancelBatchTranslate(true);
       audio.pause();
       showView("upload");
       $("trackTitle").textContent = "上传新听力";
       $("trackSub").textContent = "上传 MP3 音频与 PDF 原文，自动对齐每句话";
-      $("sidebar").classList.remove("open");
+      closeMobileDrawer();
+    });
+
+    // Confirm modal controls
+    $("confirmCancelBtn").addEventListener("click", () => resolveConfirm(false));
+    $("confirmOkBtn").addEventListener("click", () => resolveConfirm(true));
+    $("confirmModal").addEventListener("click", (e) => {
+      if (e.target === $("confirmModal")) resolveConfirm(false);
+    });
+
+    // Settings modal controls
+    $("settingsPreset").addEventListener("change", (e) => {
+      const preset = PROVIDER_PRESETS[e.target.value];
+      if (preset) {
+        $("settingsBaseUrl").value = preset.base_url;
+        $("settingsModel").value = preset.model;
+      }
+    });
+
+    $("settingsBaseUrl").addEventListener("input", (e) => {
+      $("settingsPreset").value = detectPreset(e.target.value);
+    });
+
+    $("clearApiKeyBtn").addEventListener("click", () => {
+      state.clearApiKeyPending = true;
+      $("settingsApiKey").value = "";
+      $("settingsApiKey").placeholder = "已标记清除（点击保存生效）";
+      $("clearApiKeyBtn").classList.add("hidden");
+    });
+
+    $("settingsApiKey").addEventListener("input", () => {
+      if ($("settingsApiKey").value.trim()) {
+        state.clearApiKeyPending = false;
+      }
+    });
+
+    $("cancelSettingsBtn").addEventListener("click", closeSettingsModal);
+    $("settingsModal").addEventListener("click", (e) => {
+      if (e.target === $("settingsModal")) closeSettingsModal();
+    });
+
+    $("testSettingsBtn").addEventListener("click", async () => {
+      const resultEl = $("settingsTestResult");
+      const testBtn = $("testSettingsBtn");
+      resultEl.classList.add("hidden");
+
+      if (state.clearApiKeyPending && !$("settingsApiKey").value.trim()) {
+        resultEl.textContent = "API Key 已标记清除，请先输入新的 Key 再测试。";
+        resultEl.className = "settings-test-result err";
+        resultEl.classList.remove("hidden");
+        return;
+      }
+
+      testBtn.disabled = true;
+      testBtn.textContent = "测试中...";
+      try {
+        const body = {
+          base_url: $("settingsBaseUrl").value.trim(),
+          model: $("settingsModel").value.trim(),
+          target_lang: $("settingsTargetLang").value.trim() || "简体中文",
+        };
+        const rawKey = $("settingsApiKey").value.trim();
+        if (rawKey) body.api_key = rawKey;
+
+        const res = await apiJson("/api/settings/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        resultEl.textContent = `连接成功！测试译文：${res.sample || "OK"}`;
+        resultEl.className = "settings-test-result ok";
+        resultEl.classList.remove("hidden");
+      } catch (err) {
+        resultEl.textContent = `连接失败：${err.message || "未知错误"}`;
+        resultEl.className = "settings-test-result err";
+        resultEl.classList.remove("hidden");
+      } finally {
+        testBtn.disabled = false;
+        testBtn.textContent = "测试连接";
+      }
+    });
+
+    $("saveSettingsBtn").addEventListener("click", async () => {
+      const saveBtn = $("saveSettingsBtn");
+      saveBtn.disabled = true;
+      try {
+        const payload = {
+          base_url: $("settingsBaseUrl").value.trim(),
+          api_key: $("settingsApiKey").value.trim(),
+          clear_api_key: state.clearApiKeyPending,
+          model: $("settingsModel").value.trim(),
+          target_lang: $("settingsTargetLang").value.trim() || "简体中文",
+        };
+        state.settingsCache = await apiJson("/api/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        state.clearApiKeyPending = false;
+        closeSettingsModal();
+        showToast("翻译 API 设置已保存", "success");
+      } catch (err) {
+        showToast(err.message || "保存设置失败", "error");
+      } finally {
+        saveBtn.disabled = false;
+      }
     });
 
     // Transcript tabs (PDF vs paste text)
@@ -872,7 +1834,6 @@
 
       try {
         const res = await apiJson("/api/projects", { method: "POST", body: fd });
-        // Reset file selections
         state.selectedAudioFile = null;
         state.selectedPdfFile = null;
         $("audioFileInput").value = "";
@@ -937,7 +1898,7 @@
         state.soloOverride = null;
         state.pausedAtSentenceEnd = true;
         $("pauseCue").classList.remove("hidden");
-        renderLyrics();
+        updateSoloButtonStates();
       }
     });
 
@@ -1013,17 +1974,52 @@
       document.querySelectorAll(".lyric-row.revealed").forEach((el) => el.classList.remove("revealed"));
     });
 
+    $("notesFilterBtn").addEventListener("click", () => {
+      closeOpenNoteEditorIfAny(null);
+      state.notesOnly = !state.notesOnly;
+      $("notesFilterBtn").classList.toggle("note-filter-active", state.notesOnly);
+      renderLyrics();
+    });
+
     $("searchInput").addEventListener("input", (e) => {
       state.searchQuery = e.target.value;
       renderLyrics();
     });
 
+    // Translate dropdown & cancel
+    $("translateMenuBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("exportDropdown").classList.add("hidden");
+      $("translateDropdown").classList.toggle("hidden");
+    });
+
+    document.querySelectorAll("[data-translate]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        closeAllDropdowns();
+        const action = btn.dataset.translate;
+        if (action === "untranslated") {
+          startBatchTranslate(false);
+        } else if (action === "all") {
+          startBatchTranslate(true);
+        } else if (action === "toggle") {
+          state.showTranslation = !state.showTranslation;
+          writeStorage("ls.showTranslation", state.showTranslation ? "1" : "0");
+          syncTranslationToggleUi();
+        } else if (action === "settings") {
+          openSettingsModal();
+        }
+      });
+    });
+
+    $("cancelTranslateBtn").addEventListener("click", () => cancelBatchTranslate(false));
+
     // Export menu
     $("exportMenuBtn").addEventListener("click", (e) => {
       e.stopPropagation();
+      $("translateDropdown").classList.add("hidden");
       $("exportDropdown").classList.toggle("hidden");
     });
-    document.addEventListener("click", () => $("exportDropdown").classList.add("hidden"));
+    document.addEventListener("click", closeAllDropdowns);
     document.querySelectorAll("[data-export]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (!state.currentProject) return;
@@ -1041,6 +2037,9 @@
     $("realignBtn").addEventListener("click", openRealign);
     $("retryRealignBtn").addEventListener("click", openRealign);
     $("cancelRealignBtn").addEventListener("click", () => $("realignModal").classList.add("hidden"));
+    $("realignModal").addEventListener("click", (e) => {
+      if (e.target === $("realignModal")) $("realignModal").classList.add("hidden");
+    });
     $("confirmRealignBtn").addEventListener("click", async () => {
       if (!state.currentProject) return;
       const pid = state.currentProject.id;
@@ -1056,14 +2055,45 @@
         });
         await openProject(pid);
       } catch (err) {
-        alert(err.message || "重新对齐请求失败");
+        showToast(err.message || "重新对齐请求失败", "error");
       }
     });
 
     // Keyboard shortcuts
     document.addEventListener("keydown", (e) => {
-      const tag = document.activeElement?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      // Escape closes open modals
+      if (e.key === "Escape") {
+        if (!$("confirmModal").classList.contains("hidden")) {
+          e.preventDefault();
+          resolveConfirm(false);
+          return;
+        }
+        if (!$("settingsModal").classList.contains("hidden")) {
+          e.preventDefault();
+          closeSettingsModal();
+          return;
+        }
+        if (!$("realignModal").classList.contains("hidden")) {
+          e.preventDefault();
+          $("realignModal").classList.add("hidden");
+          return;
+        }
+      }
+
+      // Cmd/Ctrl + \ toggles sidebar
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.code === "Backslash") {
+        e.preventDefault();
+        toggleSidebar();
+        return;
+      }
+
+      // Never trigger playback shortcuts when modifier keys are held (e.g., Cmd+C / Ctrl+C / Cmd+R)
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (hasOpenModal()) return;
+
+      const activeEl = document.activeElement;
+      const tag = activeEl?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) return;
       if (!state.currentProject || state.currentProject.status !== "ready") return;
 
       if (e.code === "Space") {
@@ -1090,11 +2120,20 @@
       }
     });
 
-    window.addEventListener("resize", drawWaveform);
+    window.addEventListener("resize", () => {
+      if (!isMobileViewport()) {
+        closeMobileDrawer();
+      }
+      drawWaveform();
+    });
   }
 
   // Boot
+  initTheme();
+  applySidebarCollapsedState();
+  syncTranslationToggleUi();
   initEvents();
+  startHeartbeat();
   loadProjectList().then(() => {
     if (state.projects.length > 0 && state.projects[0].status === "ready") {
       openProject(state.projects[0].id);

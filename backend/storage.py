@@ -70,6 +70,29 @@ def update_project(project_id: str, **fields: Any) -> Optional[dict[str, Any]]:
         return meta
 
 
+def apply_sentence_translations(
+    project_id: str,
+    translations: dict[int, str],
+    expected_texts: dict[int, str],
+) -> Optional[dict[int, str]]:
+    """Atomically write translated strings into matching sentences without clobbering concurrent edits."""
+    with _LOCK:
+        meta = load_project(project_id)
+        if meta is None:
+            return None
+        applied: dict[int, str] = {}
+        for s in meta.get("sentences", []):
+            sid = s.get("id")
+            if sid in translations:
+                if sid in expected_texts and s.get("text") != expected_texts[sid]:
+                    continue
+                s["translation"] = translations[sid]
+                applied[sid] = translations[sid]
+        if applied:
+            save_project(meta)
+        return applied
+
+
 def list_projects() -> list[dict[str, Any]]:
     ensure_dirs()
     items: list[dict[str, Any]] = []
@@ -144,6 +167,13 @@ def export_lrc(meta: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _format_md_time(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    mins = int(sec // 60)
+    secs = int(sec % 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
 def export_srt(meta: dict[str, Any]) -> str:
     blocks: list[str] = []
     idx = 1
@@ -156,3 +186,36 @@ def export_srt(meta: dict[str, Any]) -> str:
         blocks.append(f"{idx}\n{start} --> {end}\n{speaker}{s['text']}")
         idx += 1
     return "\n\n".join(blocks) + "\n"
+
+
+def export_markdown(meta: dict[str, Any]) -> str:
+    title = (meta.get("title") or "Listening").strip()
+    lines: list[str] = [f"# {title}", ""]
+    idx = 0
+    for s in meta.get("sentences", []):
+        if s.get("kind") == "header":
+            lines.append(f"## {s['text']}")
+            lines.append("")
+            continue
+        idx += 1
+        ts = _format_md_time(s.get("start", 0.0))
+        speaker = (s.get("speaker") or "").strip()
+        if speaker:
+            lines.append(f"**#{idx} [{ts}] {speaker}:** {s['text']}")
+        else:
+            lines.append(f"**#{idx} [{ts}]** {s['text']}")
+
+        translation = (s.get("translation") or "").strip()
+        if translation:
+            for tline in translation.splitlines():
+                lines.append(f"> {tline}")
+
+        note = (s.get("note") or "").strip()
+        if note:
+            note_lines = note.splitlines()
+            lines.append(f"📝 {note_lines[0]}")
+            for extra in note_lines[1:]:
+                lines.append(f"   {extra}")
+
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"

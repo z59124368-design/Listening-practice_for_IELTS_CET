@@ -67,5 +67,26 @@ echo "正在启动 ListenSync 听力歌词同步器: ${URL}"
     sleep 0.5
   done
 ) &
+BROWSER_PID=$!
 
-exec .venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port "${PORT}"
+cleanup() {
+  if [ -n "${BROWSER_PID:-}" ]; then
+    kill "${BROWSER_PID}" >/dev/null 2>&1 || true
+    wait "${BROWSER_PID}" >/dev/null 2>&1 || true
+    BROWSER_PID=""
+  fi
+}
+
+trap 'cleanup' EXIT
+trap 'cleanup; echo "ListenSync 已退出"; exit 0' INT TERM
+
+set +e
+.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port "${PORT}"
+SERVER_EXIT=$?
+set -e
+
+cleanup
+if [ "${SERVER_EXIT}" -eq 0 ]; then
+  echo "ListenSync 已退出"
+fi
+exit "${SERVER_EXIT}"

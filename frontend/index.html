@@ -8,23 +8,39 @@
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body class="theme-dark">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("ls.theme");
+        var isLight = saved ? saved === "light" : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches);
+        if (isLight) {
+          document.body.classList.remove("theme-dark");
+          document.body.classList.add("theme-light");
+        }
+      } catch (_) {}
+    })();
+  </script>
+
+  <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
+
   <div class="app-shell">
     <!-- Left Library Sidebar -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
-        <div class="brand">
+        <div class="brand" title="ListenSync · 听力歌词同步精听">
           <div class="brand-logo" aria-hidden="true">♪</div>
-          <div>
+          <div class="brand-text">
             <div class="brand-name">ListenSync</div>
             <div class="brand-sub">听力歌词同步精听</div>
           </div>
         </div>
-        <button class="icon-btn" id="themeToggleBtn" title="切换深浅色主题">🌙</button>
+        <button class="icon-btn sidebar-collapse-btn" id="collapseSidebarBtn" title="收起侧边栏 (⌘\)">«</button>
       </div>
 
       <div class="sidebar-actions">
-        <button class="btn-primary full-width" id="newProjectBtn">
-          <span>＋</span> 上传新听力 (MP3 + PDF)
+        <button class="btn-primary full-width" id="newProjectBtn" title="上传新听力 (MP3 + PDF)">
+          <span class="btn-icon">＋</span>
+          <span class="btn-label">上传新听力 (MP3 + PDF)</span>
         </button>
       </div>
 
@@ -40,6 +56,13 @@
         <div class="shortcut-row"><span>重听当前句</span><kbd>R</kbd></div>
         <div class="shortcut-row"><span>连续 / 单句 / 循环</span><span><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></span></div>
         <div class="shortcut-row"><span>盲听遮罩</span><kbd>B</kbd></div>
+        <div class="shortcut-row"><span>收起 / 展开侧边栏</span><kbd>⌘\</kbd></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="icon-btn" id="themeToggleBtn" title="切换深浅色主题">🌙</button>
+        <button class="icon-btn" id="settingsBtn" title="翻译 API 设置">⚙</button>
+        <button class="icon-btn danger-hover" id="shutdownBtn" title="退出程序">⏻</button>
       </div>
     </aside>
 
@@ -48,7 +71,7 @@
       <!-- Top Bar -->
       <header class="topbar" id="topbar">
         <div class="topbar-left">
-          <button class="icon-btn mobile-only" id="toggleSidebarBtn" title="显示/隐藏侧边栏">☰</button>
+          <button class="icon-btn" id="toggleSidebarBtn" title="收起 / 展开侧边栏 (⌘\)" aria-label="切换侧边栏">☰</button>
           <div class="track-meta" id="trackMeta">
             <h1 class="track-title" id="trackTitle">欢迎使用 ListenSync</h1>
             <div class="track-sub" id="trackSub">上传 MP3 音频与 PDF 原文，像看歌词一样听听力、逐句精听</div>
@@ -57,26 +80,54 @@
 
         <div class="topbar-tools hidden" id="playerTools">
           <div class="search-box">
-            <span class="search-icon">🔍</span>
-            <input type="text" id="searchInput" placeholder="搜索原文句子..." />
+            <span class="search-icon" aria-hidden="true">🔍</span>
+            <input type="text" id="searchInput" placeholder="搜索原文、译文或笔记..." />
           </div>
-          <button class="tool-btn" id="blindModeBtn" title="盲听模式 (快捷键 B)">
-            <span>👁</span> 盲听遮罩
-          </button>
-          <button class="tool-btn active" id="autoScrollBtn" title="播放时自动滚动居中">
-            <span>⇅</span> 自动跟随
-          </button>
-          <button class="tool-btn" id="realignBtn" title="更换模型重新对齐时间轴">
-            <span>🔄</span> 重新对齐
-          </button>
+
           <div class="dropdown">
-            <button class="tool-btn" id="exportMenuBtn">
-              <span>⬇</span> 导出字幕
+            <button class="tool-btn" id="translateMenuBtn" title="AI 逐句翻译">
+              <span class="tool-icon">🌐</span>
+              <span class="tool-label">翻译</span>
+            </button>
+            <div class="dropdown-menu hidden" id="translateDropdown">
+              <button data-translate="untranslated">翻译未翻译的句子</button>
+              <button data-translate="all">重新翻译全部</button>
+              <button data-translate="toggle" id="toggleTranslationBtn">隐藏译文</button>
+              <div class="dropdown-divider"></div>
+              <button data-translate="settings">翻译 API 设置…</button>
+            </div>
+          </div>
+
+          <button class="tool-btn" id="notesFilterBtn" title="只看有笔记的句子">
+            <span class="tool-icon">📝</span>
+            <span class="tool-label">只看笔记</span>
+          </button>
+
+          <button class="tool-btn" id="blindModeBtn" title="盲听模式 (快捷键 B)">
+            <span class="tool-icon">👁</span>
+            <span class="tool-label">盲听遮罩</span>
+          </button>
+
+          <button class="tool-btn active" id="autoScrollBtn" title="播放时自动滚动居中">
+            <span class="tool-icon">⇅</span>
+            <span class="tool-label">自动跟随</span>
+          </button>
+
+          <button class="tool-btn" id="realignBtn" title="更换模型重新对齐时间轴">
+            <span class="tool-icon">🔄</span>
+            <span class="tool-label">重新对齐</span>
+          </button>
+
+          <div class="dropdown">
+            <button class="tool-btn" id="exportMenuBtn" title="导出字幕或笔记">
+              <span class="tool-icon">⬇</span>
+              <span class="tool-label">导出</span>
             </button>
             <div class="dropdown-menu hidden" id="exportDropdown">
               <button data-export="lrc">导出歌词 (.lrc)</button>
               <button data-export="srt">导出字幕 (.srt)</button>
               <button data-export="json">导出时间轴 (.json)</button>
+              <button data-export="md">导出笔记 (.md)</button>
             </div>
           </div>
         </div>
@@ -87,7 +138,7 @@
         <div class="upload-card">
           <div class="upload-hero">
             <h2>上传听力音频与原文，自动生成逐句同步歌词</h2>
-            <p>支持点击任意句子跳转播放、单句精听自动暂停、单句循环跟读以及时间戳微调。</p>
+            <p>支持点击任意句子跳转播放、单句精听自动暂停、单句循环跟读、AI 逐句翻译与笔记记录。</p>
           </div>
 
           <form id="uploadForm" class="upload-form">
@@ -180,8 +231,16 @@
 
       <!-- View 3: Lyrics Sync Player -->
       <section class="lyrics-stage hidden" id="lyricsStage">
+        <div class="translate-banner hidden" id="translateProgressBar">
+          <div class="translate-banner-left">
+            <span class="mini-spinner" aria-hidden="true"></span>
+            <span id="translateProgressText">翻译中 0/0</span>
+          </div>
+          <button type="button" class="mini-btn" id="cancelTranslateBtn">取消翻译</button>
+        </div>
+
         <div class="lyrics-scroll" id="lyricsScroll">
-          <div class="lyrics-list" id="lyricsList"></div>
+          <div class="lyrics-list mode-continuous" id="lyricsList"></div>
         </div>
 
         <button class="jump-active-btn hidden" id="jumpActiveBtn">
@@ -252,7 +311,7 @@
   <div class="modal-backdrop hidden" id="realignModal">
     <div class="modal-card">
       <h3>重新对齐时间轴</h3>
-      <p>如果对部分句子的时间边界不满意，可以更换更高精度的模型或指定语言重新对齐。</p>
+      <p>如果对部分句子的时间边界不满意，可以更换更高精度的模型或指定语言重新对齐。已有译文和笔记将被保留。</p>
       <div class="field">
         <label for="realignLanguage">听力语言</label>
         <select id="realignLanguage">
@@ -278,6 +337,84 @@
         <button class="btn-secondary" id="cancelRealignBtn">取消</button>
         <button class="btn-primary" id="confirmRealignBtn">开始重新对齐</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Translation Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal-card modal-wide">
+      <h3>翻译 API 设置</h3>
+      <p>支持任意 OpenAI 兼容的 Chat Completions 接口，密钥仅保存在本地 <code>data/settings.json</code>。</p>
+
+      <div class="field">
+        <label for="settingsPreset">服务商预设</label>
+        <select id="settingsPreset">
+          <option value="deepseek">DeepSeek</option>
+          <option value="openai">OpenAI</option>
+          <option value="qwen">通义千问 (DashScope)</option>
+          <option value="kimi">Kimi (Moonshot)</option>
+          <option value="siliconflow">硅基流动 (SiliconFlow)</option>
+          <option value="custom">自定义</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="settingsBaseUrl">Base URL</label>
+        <input type="url" id="settingsBaseUrl" placeholder="https://api.deepseek.com/v1" autocomplete="off" />
+      </div>
+
+      <div class="field">
+        <div class="field-label-row">
+          <label for="settingsApiKey">API Key</label>
+          <button type="button" class="link-btn danger hidden" id="clearApiKeyBtn">清除已保存 Key</button>
+        </div>
+        <input type="password" id="settingsApiKey" placeholder="输入 API Key (sk-...)" autocomplete="new-password" />
+      </div>
+
+      <div class="settings-two-col">
+        <div class="field">
+          <label for="settingsModel">模型名称</label>
+          <input type="text" id="settingsModel" placeholder="deepseek-chat" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="settingsTargetLang">目标语言</label>
+          <input type="text" id="settingsTargetLang" placeholder="简体中文" value="简体中文" />
+        </div>
+      </div>
+
+      <div class="settings-test-result hidden" id="settingsTestResult"></div>
+
+      <div class="modal-actions modal-actions-split">
+        <button type="button" class="btn-secondary" id="testSettingsBtn">测试连接</button>
+        <div class="modal-actions-right">
+          <button type="button" class="btn-secondary" id="cancelSettingsBtn">取消</button>
+          <button type="button" class="btn-primary" id="saveSettingsBtn">保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Confirm Dialog -->
+  <div class="modal-backdrop hidden" id="confirmModal">
+    <div class="modal-card modal-compact">
+      <h3 id="confirmTitle">确认操作</h3>
+      <p id="confirmMessage"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" id="confirmCancelBtn">取消</button>
+        <button type="button" class="btn-primary" id="confirmOkBtn">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <!-- Shutdown Screen -->
+  <div class="shutdown-overlay hidden" id="shutdownOverlay">
+    <div class="shutdown-card">
+      <div class="brand-logo shutdown-logo" aria-hidden="true">♪</div>
+      <h2>ListenSync 已退出</h2>
+      <p>本地服务进程已安全停止，您现在可以关闭此浏览器页面。</p>
     </div>
   </div>
 

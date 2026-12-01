@@ -8,13 +8,14 @@ import mimetypes
 import os
 import re
 import shutil
+import signal
 import threading
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 from urllib.parse import quote
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -22,9 +23,11 @@ from pydantic import BaseModel
 from .aligner import align_audio_and_transcript
 from .pdf_parser import parse_pdf_transcript, parse_plain_transcript
 from .storage import (
+    apply_sentence_translations,
     delete_project,
     ensure_dirs,
     export_lrc,
+    export_markdown,
     export_srt,
     list_projects,
     load_project,
@@ -33,6 +36,14 @@ from .storage import (
     save_project,
     update_project,
 )
+from .translator import (
+    TranslatorError,
+    load_settings,
+    public_settings,
+    save_settings,
+    test_connection,
+    translate_batch,
+)
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -40,17 +51,105 @@ FRONTEND_DIR = BASE_DIR / "frontend"
 
 ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus", ".webm", ".mp4"}
 
-@asynccontextmanager
-async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
-    ensure_dirs()
-    yield
-
-
-app = FastAPI(title="ListenSync API", version="1.0.0", lifespan=_lifespan)
-
 # Track running alignment threads to avoid duplicate concurrent jobs per project
 _ACTIVE_JOBS: set[str] = set()
 _JOBS_LOCK = threading.Lock()
+
+# Browser client heartbeat watchdog for auto-exit when all tabs close
+HEARTBEAT_TIMEOUT_SEC = 150.0
+EMPTY_GRACE_SEC = 5.0
+WATCHDOG_INTERVAL_SEC = 2.0
+
+_CLIENTS_LOCK = threading.Lock()
+_CLIENTS: dict[str, float] = {}
+_EVER_HAD_CLIENT = False
+_EMPTY_SINCE: Optional[float] = None
+_SHUTDOWN_TRIGGERED = False
+_WATCHDOG_STOP = threading.Event()
+
+
+def _auto_exit_enabled() -> bool:
+    val = os.environ.get("LISTENSYNC_AUTO_EXIT", "1").strip().lower()
+    return val not in {"0", "false", "no", "off"}
+
+
+def _trigger_shutdown(delay_sec: float = 0.0) -> None:
+    global _SHUTDOWN_TRIGGERED
+    with _CLIENTS_LOCK:
+        if _SHUTDOWN_TRIGGERED:
+            return
+        _SHUTDOWN_TRIGGERED = True
+
+    def _send_sigint() -> None:
+        if delay_sec > 0:
+            time.sleep(delay_sec)
+        try:
+            os.kill(os.getpid(), signal.SIGINT)
+        except OSError:
+            pass
+
+    threading.Thread(target=_send_sigint, name="listensync-shutdown", daemon=True).start()
+
+
+def _watchdog_loop() -> None:
+    global _EMPTY_SINCE
+    while not _WATCHDOG_STOP.wait(WATCHDOG_INTERVAL_SEC):
+        if not _auto_exit_enabled():
+            continue
+        now = time.monotonic()
+        should_exit = False
+        with _CLIENTS_LOCK:
+            stale = [cid for cid, last_ts in _CLIENTS.items() if now - last_ts > HEARTBEAT_TIMEOUT_SEC]
+            for cid in stale:
+                _CLIENTS.pop(cid, None)
+
+            if not _EVER_HAD_CLIENT:
+                continue
+
+            if _CLIENTS:
+                _EMPTY_SINCE = None
+                continue
+
+            with _JOBS_LOCK:
+                has_jobs = bool(_ACTIVE_JOBS)
+
+            if has_jobs:
+                _EMPTY_SINCE = now
+                continue
+
+            if _EMPTY_SINCE is None:
+                _EMPTY_SINCE = now
+            elif now - _EMPTY_SINCE >= EMPTY_GRACE_SEC and not _SHUTDOWN_TRIGGERED:
+                should_exit = True
+
+        if should_exit:
+            _trigger_shutdown(delay_sec=0.0)
+            return
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    global _EVER_HAD_CLIENT, _EMPTY_SINCE, _SHUTDOWN_TRIGGERED
+    ensure_dirs()
+    _WATCHDOG_STOP.clear()
+    with _CLIENTS_LOCK:
+        _CLIENTS.clear()
+        _EVER_HAD_CLIENT = False
+        _EMPTY_SINCE = None
+        _SHUTDOWN_TRIGGERED = False
+    watchdog: Optional[threading.Thread] = None
+    if _auto_exit_enabled():
+        watchdog = threading.Thread(target=_watchdog_loop, name="listensync-watchdog", daemon=True)
+        watchdog.start()
+    try:
+        yield
+    finally:
+        _WATCHDOG_STOP.set()
+        if watchdog is not None:
+            watchdog.join(timeout=1.0)
+
+
+app = FastAPI(title="ListenSync API", version="1.0.0", lifespan=_lifespan)
 
 
 class SentenceUpdate(BaseModel):
@@ -58,6 +157,7 @@ class SentenceUpdate(BaseModel):
     speaker: Optional[str] = None
     start: Optional[float] = None
     end: Optional[float] = None
+    note: Optional[str] = None
 
 
 class SentenceSplitRequest(BaseModel):
@@ -68,6 +168,26 @@ class SentenceSplitRequest(BaseModel):
 class RealignRequest(BaseModel):
     model_size: str = "base"
     language: str = "auto"
+
+
+class SettingsUpdate(BaseModel):
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    clear_api_key: bool = False
+    model: Optional[str] = None
+    target_lang: Optional[str] = None
+
+
+class SettingsTestRequest(BaseModel):
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    model: Optional[str] = None
+    target_lang: Optional[str] = None
+
+
+class TranslateRequest(BaseModel):
+    sentence_ids: list[int]
+    force: bool = False
 
 
 def _audio_media_type(path: Path) -> str:
@@ -157,6 +277,83 @@ def _reindex_and_save(meta: dict[str, Any], new_list: list[dict[str, Any]]) -> d
 @app.get("/")
 def serve_index() -> FileResponse:
     return FileResponse(FRONTEND_DIR / "index.html")
+
+
+async def _parse_json_body(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+@app.post("/api/heartbeat")
+async def api_heartbeat(request: Request) -> dict[str, Any]:
+    global _EVER_HAD_CLIENT, _EMPTY_SINCE
+    payload = await _parse_json_body(request)
+    client_id = str(payload.get("client_id") or "").strip()
+    if not client_id:
+        raise HTTPException(status_code=400, detail="缺少 client_id")
+    now = time.monotonic()
+    with _CLIENTS_LOCK:
+        _CLIENTS[client_id] = now
+        _EVER_HAD_CLIENT = True
+        _EMPTY_SINCE = None
+        active_count = len(_CLIENTS)
+    return {"ok": True, "active_clients": active_count}
+
+
+@app.post("/api/client-closed")
+async def api_client_closed(request: Request) -> dict[str, Any]:
+    global _EMPTY_SINCE
+    payload = await _parse_json_body(request)
+    client_id = str(payload.get("client_id") or "").strip()
+    with _CLIENTS_LOCK:
+        if client_id:
+            _CLIENTS.pop(client_id, None)
+        if _EVER_HAD_CLIENT and not _CLIENTS and _EMPTY_SINCE is None:
+            _EMPTY_SINCE = time.monotonic()
+        active_count = len(_CLIENTS)
+    return {"ok": True, "active_clients": active_count}
+
+
+@app.post("/api/shutdown")
+def api_shutdown() -> dict[str, Any]:
+    _trigger_shutdown(delay_sec=0.15)
+    return {"ok": True, "status": "shutting_down"}
+
+
+@app.get("/api/settings")
+def api_get_settings() -> dict[str, Any]:
+    return public_settings(load_settings())
+
+
+@app.put("/api/settings")
+def api_update_settings(body: SettingsUpdate) -> dict[str, Any]:
+    saved = save_settings(body.model_dump())
+    return public_settings(saved)
+
+
+@app.post("/api/settings/test")
+def api_test_settings(body: Optional[SettingsTestRequest] = None) -> dict[str, Any]:
+    merged = load_settings()
+    if body is not None:
+        if body.base_url is not None and body.base_url.strip():
+            merged["base_url"] = body.base_url.strip().rstrip("/")
+        if body.api_key is not None and body.api_key.strip():
+            merged["api_key"] = body.api_key.strip()
+        if body.model is not None and body.model.strip():
+            merged["model"] = body.model.strip()
+        if body.target_lang is not None and body.target_lang.strip():
+            merged["target_lang"] = body.target_lang.strip()
+    try:
+        sample = test_connection(merged)
+    except TranslatorError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {"ok": True, "sample": sample}
 
 
 @app.get("/api/projects")
@@ -304,6 +501,87 @@ def api_realign_project(
     return {"id": project_id, "status": "processing"}
 
 
+@app.post("/api/projects/{project_id}/translate")
+def api_translate_project(project_id: str, req: TranslateRequest) -> dict[str, Any]:
+    settings = load_settings()
+    if not (settings.get("api_key") or "").strip():
+        raise HTTPException(status_code=400, detail="请先在设置中配置翻译 API")
+
+    meta = load_project(project_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="未找到项目")
+
+    unique_ids: list[int] = []
+    seen: set[int] = set()
+    for sid in req.sentence_ids:
+        if sid not in seen:
+            seen.add(sid)
+            unique_ids.append(sid)
+
+    if len(unique_ids) > 30:
+        raise HTTPException(status_code=400, detail="单次最多翻译 30 句")
+    if not unique_ids:
+        return {"translations": {}}
+
+    sentences = meta.get("sentences", [])
+    by_id: dict[int, tuple[int, dict[str, Any]]] = {
+        s["id"]: (idx, s) for idx, s in enumerate(sentences) if s.get("kind") != "header"
+    }
+
+    already_translated: dict[int, str] = {}
+    to_translate: list[dict[str, Any]] = []
+    earliest_idx: Optional[int] = None
+
+    for sid in unique_ids:
+        found = by_id.get(sid)
+        if not found:
+            continue
+        idx, sent = found
+        existing = (sent.get("translation") or "").strip()
+        if not req.force and existing:
+            already_translated[sid] = existing
+            continue
+        to_translate.append(
+            {
+                "id": sid,
+                "speaker": sent.get("speaker") or "",
+                "text": sent.get("text") or "",
+            }
+        )
+        if earliest_idx is None or idx < earliest_idx:
+            earliest_idx = idx
+
+    if not to_translate:
+        return {"translations": {str(k): v for k, v in already_translated.items()}}
+
+    context: list[str] = []
+    if earliest_idx is not None and earliest_idx > 0:
+        for prev in reversed(sentences[:earliest_idx]):
+            if prev.get("kind") == "header":
+                continue
+            sp = (prev.get("speaker") or "").strip()
+            txt = (prev.get("text") or "").strip()
+            if txt:
+                context.append(f"{sp}: {txt}" if sp else txt)
+            if len(context) >= 3:
+                break
+        context.reverse()
+
+    try:
+        translated = translate_batch(to_translate, settings=settings, context=context or None)
+    except TranslatorError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    expected_texts = {it["id"]: it["text"] for it in to_translate}
+    applied = apply_sentence_translations(project_id, translated, expected_texts)
+    if applied is None:
+        raise HTTPException(status_code=404, detail="未找到项目")
+
+    merged_out = dict(already_translated)
+    merged_out.update(applied)
+    return {"translations": {str(k): v for k, v in merged_out.items()}}
+
+
 @app.patch("/api/projects/{project_id}/sentences/{sentence_id}")
 def api_update_sentence(project_id: str, sentence_id: int, body: SentenceUpdate) -> dict[str, Any]:
     meta = load_project(project_id)
@@ -315,9 +593,18 @@ def api_update_sentence(project_id: str, sentence_id: int, body: SentenceUpdate)
         raise HTTPException(status_code=404, detail="未找到对应句子")
 
     if body.text is not None:
-        target["text"] = body.text.strip()
+        new_text = body.text.strip()
+        if new_text != target.get("text"):
+            target["text"] = new_text
+            target.pop("translation", None)
     if body.speaker is not None:
         target["speaker"] = body.speaker.strip()
+    if body.note is not None:
+        cleaned_note = body.note.strip()
+        if cleaned_note:
+            target["note"] = cleaned_note
+        else:
+            target.pop("note", None)
     duration = float(meta.get("duration") or 0.0)
     if body.start is not None:
         target["start"] = round(max(0.0, min(duration or 99999.0, body.start)), 3)
@@ -359,11 +646,14 @@ def api_split_sentence(project_id: str, sentence_id: int, body: SentenceSplitReq
     first = dict(cur)
     first["text"] = left_txt
     first["end"] = mid_t
+    first.pop("translation", None)
 
     second = dict(cur)
     second["text"] = right_txt
     second["start"] = mid_t
     second["end"] = max(mid_t + 0.15, s_end)
+    second.pop("translation", None)
+    second.pop("note", None)
 
     new_list = sentences[:idx] + [first, second] + sentences[idx + 1 :]
     return _reindex_and_save(meta, new_list)
@@ -388,6 +678,12 @@ def api_merge_next_sentence(project_id: str, sentence_id: int) -> dict[str, Any]
     cur["text"] = f"{cur['text']} {nxt['text']}".strip()
     cur["end"] = max(float(cur["end"]), float(nxt["end"]))
     cur["confidence"] = round(0.5 * (float(cur.get("confidence", 0.5)) + float(nxt.get("confidence", 0.5))), 2)
+    cur.pop("translation", None)
+    merged_notes = [n.strip() for n in (cur.get("note", ""), nxt.get("note", "")) if n and n.strip()]
+    if merged_notes:
+        cur["note"] = "\n".join(merged_notes)
+    else:
+        cur.pop("note", None)
 
     new_list = sentences[:next_idx] + sentences[next_idx + 1 :]
     return _reindex_and_save(meta, new_list)
@@ -410,9 +706,10 @@ def api_export(project_id: str, format: str = Query("lrc")) -> PlainTextResponse
         "lrc": (export_lrc, "text/plain"),
         "srt": (export_srt, "text/plain"),
         "json": (lambda m: json.dumps(m.get("sentences", []), ensure_ascii=False, indent=2), "application/json"),
+        "md": (export_markdown, "text/markdown"),
     }
     if fmt not in exporters:
-        raise HTTPException(status_code=400, detail="不支持的导出格式，请选择 lrc / srt / json")
+        raise HTTPException(status_code=400, detail="不支持的导出格式，请选择 lrc / srt / json / md")
     builder, media_type = exporters[fmt]
     return PlainTextResponse(
         builder(meta),
