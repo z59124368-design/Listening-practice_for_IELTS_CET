@@ -17,7 +17,7 @@ from typing import Any, AsyncIterator, Optional
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -168,8 +168,9 @@ async def _no_cache_frontend_middleware(request: Request, call_next: Any) -> Any
     response = await call_next(request)
     path = request.url.path
     if path == "/" or path.startswith("/static/"):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
     return response
 
 
@@ -295,9 +296,37 @@ def _reindex_and_save(meta: dict[str, Any], new_list: list[dict[str, Any]]) -> d
     return {"sentences": new_list}
 
 
+def _frontend_asset_version() -> str:
+    mtimes: list[int] = []
+    for name in ("style.css", "app.js", "index.html"):
+        p = FRONTEND_DIR / name
+        try:
+            mtimes.append(int(p.stat().st_mtime))
+        except OSError:
+            mtimes.append(0)
+    return "-".join(str(m) for m in mtimes)
+
+
 @app.get("/")
-def serve_index() -> FileResponse:
-    return FileResponse(FRONTEND_DIR / "index.html")
+def serve_index() -> HTMLResponse:
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    ver = _frontend_asset_version()
+    html = re.sub(r'(/static/style\.css)(?:\?[^"]*)?', rf"\1?v={ver}", html)
+    html = re.sub(r'(/static/app\.js)(?:\?[^"]*)?', rf"\1?v={ver}", html)
+    return HTMLResponse(
+        content=html,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+            "Clear-Site-Data": '"cache"',
+        },
+    )
+
+
+@app.get("/favicon.ico")
+def serve_favicon() -> Response:
+    return Response(status_code=204)
 
 
 async def _parse_json_body(request: Request) -> dict[str, Any]:

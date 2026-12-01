@@ -2266,6 +2266,11 @@
   }
 
   // Boot
+  if (window.location.search && window.location.search.includes("v=")) {
+    try {
+      window.history.replaceState(null, "", window.location.pathname + window.location.hash);
+    } catch (_) {}
+  }
   initTheme();
   applySidebarCollapsedState();
   syncTranslationToggleUi();

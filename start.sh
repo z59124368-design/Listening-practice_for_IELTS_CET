@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 
 PORT="${PORT:-8765}"
 URL="http://127.0.0.1:${PORT}"
+LAUNCH_URL="${URL}/?v=$(date +%s)"
 
 pick_python() {
   for cand in \
@@ -60,15 +61,16 @@ fi
 # If ListenSync is already running on this port, just open the browser and exit cleanly
 if .venv/bin/python -c "import urllib.request; urllib.request.urlopen('${URL}/api/projects', timeout=0.6).read()" >/dev/null 2>&1; then
   echo "ListenSync 已在运行，正在打开浏览器: ${URL}"
-  open_browser "${URL}"
+  open_browser "${LAUNCH_URL}"
   exit 0
 fi
 
 echo "正在启动 ListenSync 听力歌词同步器: ${URL}"
+echo "提示：使用期间请保持此终端在后台，关闭所有 ListenSync 网页后约 4 秒将自动退出并关闭终端。"
 (
   for _ in $(seq 1 40); do
     if .venv/bin/python -c "import socket; s=socket.create_connection(('127.0.0.1', ${PORT}), 0.5); s.close()" >/dev/null 2>&1; then
-      open_browser "${URL}"
+      open_browser "${LAUNCH_URL}"
       exit 0
     fi
     sleep 0.5
